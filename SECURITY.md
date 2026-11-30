@@ -26,4 +26,4 @@ issue. One person maintains this, so replies may take a while.
 
 Release binaries **aren't code-signed**, so SmartScreen warns on first run. Each release publishes
 `SHA256SUMS.txt` to compare against `Get-FileHash`, and a build-provenance attestation (see the
-README's Install section). Assume unsigned until a release says otherwise.
+README's Install section).

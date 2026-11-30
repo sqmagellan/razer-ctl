@@ -1,9 +1,7 @@
 # Contributing
 
-Two facts shape everything below:
-
 1. **It talks directly to the laptop's embedded controller.** A wrong command doesn't throw an
-   exception; it writes to firmware. The bar is hardware evidence, not plausibility.
+   exception; it writes to firmware. Changes need hardware evidence.
 2. **The maintainer has one laptop**, a Blade 16 (2023), PID `0x029F`. Every other model rests on
    someone else's report.
 
@@ -51,8 +49,7 @@ When adding or changing a device descriptor:
   `fan_actual_rpm`. Don't infer it from a similar model.
 - **Don't invent init sequences.** The generic profile ships *no* init commands on purpose; a
   plausible but wrong startup sequence is worse than none.
-- Say in the PR what you verified on hardware and what you didn't. "Transcribed, not tested" is
-  useful. A claim of testing that didn't happen is not.
+- Say in the PR what you tested on hardware and what you only transcribed.
 
 ### Protocol sources and licensing
 

@@ -14,7 +14,7 @@ Full details in [CHANGELOG.md](https://github.com/sqmagellan/razer-ctl/blob/main
 
 Unsigned Windows x86-64 binaries, so SmartScreen warns on first run. Hashes are in `SHA256SUMS.txt`.
 
-Each binary carries a build-provenance attestation proving this repo's release workflow built it from this tag:
+Each binary carries a build-provenance attestation that shows this repo's release workflow built it from this tag:
 
 ```
 gh attestation verify razer-tray.exe --repo sqmagellan/razer-ctl --source-ref refs/tags/v0.9.8 --signer-workflow sqmagellan/razer-ctl/.github/workflows/release.yml

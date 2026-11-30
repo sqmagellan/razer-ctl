@@ -221,9 +221,9 @@ run at 5000; the tray ran 11 minutes on the existing config, a missing config an
 - Versions: `razer-tray` 0.9.6, `librazer` 0.10.0 (breaking: `ConfigState` gains `ac_state_unset`
   and `battery_state_unset`), `razer-cli` 0.9.0.
 
-## 0.9.5: keyboard colors, a clearer menu, and a tray that can't die at login or lose its config
+## 0.9.5: keyboard colors, a clearer menu, login start and config fixes
 Built and tested on `0x029F` (2026-09-23). Probes on the same machine set the scope: `0x070f` is Max
-Fan (fans 2100 → 4700 RPM, no charging above the limit); tray and CLI together cause no bad fan
+Fan (fans 2100 to 4700 RPM, no charging above the limit); tray and CLI together cause no bad fan
 reads (0/60 either way); the ACPI "High Precision Temperature" counter is frozen at 45.05 °C under
 load like the others; the machine sleeps in Modern Standby (69 standby cycles in 17 days, 5
 resumes); the EC kept its state across two measured standbys.
@@ -309,7 +309,7 @@ HW-verified on `0x029F` (2026-09-05).
   path is bit-identical to before; one of three new tests checks that. Only the saved profile
   changes. Whether a manual edit should override a running Action on the device, or wait until it
   ends, is a separate question, left untouched.
-- **`librazer` 0.8.7 → 0.8.8** for `DeviceState::carry_changes`. It only adds, so `razer-cli` stays
+- **`librazer` 0.8.7 to 0.8.8** for `DeviceState::carry_changes`. It only adds, so `razer-cli` stays
   at 0.8.7. Verified on the Blade: `fmt --check`, clippy `--target x86_64-pc-windows-msvc
   -Dwarnings`, `cargo build --release`, and 122 tests.
 
@@ -340,13 +340,13 @@ HW-verified on `0x029F` (2026-08-15).
 - **`cargo audit` runs weekly in its own workflow.** CI catches a change that broke something;
   audit catches a world that changed under untouched code, which only a timer finds, and a separate
   workflow keeps four build/test jobs from rerunning weekly. The bumps that paid off here were
-  advisory- or capability-driven, never calendar-driven: single-instance 0.1.2 → 0.3 dropped the
-  unmaintained `failure` dep (RUSTSEC-2019-0036 / -2020-0036, CVSS 9.8), and tray-icon 0.11.3 →
+  advisory- or capability-driven, never calendar-driven: single-instance 0.1.2 to 0.3 dropped the
+  unmaintained `failure` dep (RUSTSEC-2019-0036 / -2020-0036, CVSS 9.8), and tray-icon 0.11.3 to
   0.19 removed a keyboard-hook hack. Version lag alone isn't a defect. Not `--deny warnings`: the
   first run found 13 warnings and zero vulnerabilities in 371 dependencies, ten of the warnings in
   the Linux-only GTK stack that lets `cargo build` run on a Linux runner. `cargo-audit` fails on
   vulnerabilities by default.
-- **clap 4.6.1 → 4.6.6** (lockfile only), the one bump outstanding; three of the four crates
+- **clap 4.6.1 to 4.6.6** (lockfile only), the one bump outstanding; three of the four crates
   checked were current. `Cargo.toml` lists a caret floor, not what gets built, so reading manifests
   instead of the lockfile overstated the work by three crates. The resolver also merged duplicate
   `windows-*` crates (net -5 crates); nothing `razer-tray` declares changed. Verified on the Blade:
@@ -462,7 +462,7 @@ Landed on `0.9.0` (tray stayed `0.9.0`, CLI `0.8.6`); all HW-verified on `0x029F
   hardware, set point 2000 still idles at ~2400 and the fan won't pass 5000.
 
 **Housekeeping**
-- **tray-icon 0.11.3 → 0.19**: hover-driven tooltip refresh, which let the global keyboard hook go
+- **tray-icon 0.11.3 to 0.19**: hover-driven tooltip refresh, which let the global keyboard hook go
   (see Quirks).
 - **Security**: dropped the unmaintained `failure` crate (RUSTSEC) via single-instance 0.3 and took
   patched `crossbeam-epoch` and `anyhow`. Audit-clean apart from Linux-only GTK dependencies that

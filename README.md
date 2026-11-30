@@ -21,7 +21,7 @@ history and measurements; `README.upstream.md` covers the original project.
 - **Performance mode**: Battery, Silent, Balanced, Performance, Hyperboost, and Custom (CPU and GPU
   boost, plus Max fan speed).
 - **Fan**: Auto, or Manual at a set RPM within the model's range (2000–5000 on the 2023 Blade 16;
-  3800 or more in Custom). Only Auto can stop the fans.
+  see Quirks for Custom). Only Auto can stop the fans.
 - **Keyboard lighting**: the EC's effects (Off, Spectrum, Wave, Breathing) or a custom color: config
   presets, one color or one per row, or "Follow performance mode" (matches the tray icon). Optional
   **Battery bar**: keys 1–0 show the charge in tens, cyan while charging. Brightness 0–100%. Fn keys
@@ -40,8 +40,8 @@ history and measurements; `README.upstream.md` covers the original project.
   A notification and the menu say so. `weak_charger_guard = false` turns it off.
 - **Fan guard** (on by default): a manual fan goes to full speed while the laptop is hot. `fan_guard
   = false` turns it off; `fan_guard_cpu_c` and `fan_guard_gpu_c` set the triggers.
-- **Match Windows power to Razer performance mode** (off by default): Battery and Silent → Best power
-  efficiency, Balanced → Balanced, the rest → Best performance. Turning it off restores each source's
+- **Match Windows power to Razer performance mode** (off by default): Battery and Silent use Best power
+  efficiency, Balanced uses Balanced, the rest use Best performance. Turning it off restores each source's
   earlier mode.
 - **Game rules ("Actions")**: settings that apply while a named app runs. A rule can match several
   executables, carry a `priority`, be disabled, or require AC (`require_ac`). It changes only the
@@ -114,7 +114,7 @@ Config: `%APPDATA%\razer-tray\config\default-config.toml`. Log:
 | Razer Blade 15 (2022) | `0x028A` | 3500–5000 RPM |
 
 **Other models** get a generic profile with every feature offered and a fan range from community
-data for 44 more PIDs. There's no init sequence; a guessed one is worse than none. A logo, keyboard
+data for 44 more PIDs. It ships no init sequence, since a guessed one could send the EC wrong values. A logo, keyboard
 brightness, charge limit or Max Fan the firmware lacks shows "(not supported)" and is left alone;
 any other missing command fails with an error that names it. `razer-cli auto info` marks what's
 missing. Expect perf modes and fans to work. If you try one, please
@@ -133,7 +133,7 @@ Download both `.exe` files from the
 [latest release](https://github.com/sqmagellan/razer-ctl/releases/latest), put the tray anywhere, run
 it and tick "Start with Windows". Neither needs admin rights or writes outside your profile.
 
-**The binaries aren't code-signed**, so SmartScreen warns on first run (*More info* → *Run anyway*).
+**The binaries aren't code-signed**, so SmartScreen warns on first run (*More info*, then *Run anyway*).
 Each release lists a SHA-256 per file in `SHA256SUMS.txt`:
 
 ```powershell
