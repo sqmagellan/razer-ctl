@@ -27,6 +27,8 @@ hardware yet.
   [nezinomas/blade-lite](https://github.com/nezinomas/blade-lite) (MIT).
 
 **Fixes**
+- **`url` 2.5.8 to 2.5.9** (lockfile only) for RUSTSEC-2026-0592, a stack overflow in `Url::origin()`
+  on nested `blob:` URLs. The tray never parses such URLs; the weekly audit flagged it.
 - **Manual fan read from fan 2.** On `0x029F` the EC runs fan 1 faster than a low set point, and
   once (raw writes) put its own number in fan 1's set point. The set point now comes from fan 2,
   and fan 1 counts as drift only when it is below it.
