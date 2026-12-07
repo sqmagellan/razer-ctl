@@ -27,6 +27,10 @@ hardware yet.
   [nezinomas/blade-lite](https://github.com/nezinomas/blade-lite) (MIT).
 
 **Fixes**
+- **`serde_json` 1.0.150 to 1.0.157** (lockfile only) for RUSTSEC-2026-0649 (a `RawValue` read from
+  a map skips JSON validation) and RUSTSEC-2026-0650 (a deeply nested `Value` can overflow the stack).
+  razer-ctl parses only its own local files with it and never uses `RawValue`; the weekly audit
+  flagged it.
 - **`url` 2.5.8 to 2.5.9** (lockfile only) for RUSTSEC-2026-0592, a stack overflow in `Url::origin()`
   on nested `blob:` URLs. The tray never parses such URLs; the weekly audit flagged it.
 - **Manual fan read from fan 2.** On `0x029F` the EC runs fan 1 faster than a low set point, and
