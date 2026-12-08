@@ -432,24 +432,74 @@ impl DeviceState {
     /// perf mode with the fan and logo still on their previous settings. Every write is
     /// now attempted, and the first hard error is returned once the sequence completes.
     fn apply_perf_fan_logo(&self, device: &impl HidTransport) -> Result<()> {
-        // Boosts are only meaningful once Custom is set, so that inner chain still stops
-        // on error -- but it no longer aborts the fan/logo writes below.
+        // Validate manual RPM up front so an unrepresentable RPM neither switches the fan
+        // to Manual nor silently drops an existing Manual fan back to Auto.
+        let invalid_manual_rpm = match self.fan_speed {
+            FanSpeed::Manual(rpm)
+                if !rpm.is_multiple_of(100)
+                    || !(FAN_RPM_MIN_ANY..=FAN_RPM_MAX_ANY).contains(&rpm) =>
+            {
+                Some(rpm)
+            }
+            _ => None,
+        };
+        let preserved_fan = if invalid_manual_rpm.is_some() {
+            command::get_perf_mode(device)
+                .map(|(_, f)| f)
+                .unwrap_or(FanMode::Auto)
+        } else {
+            FanMode::Auto
+        };
+
+        // Non-Custom Auto writes (perf, Auto) once instead of repeating the exact same
+        // 0x0d02 packet in the fan step. Manual keeps the measured two-step write
+        // (0.9.8: perf Auto then perf Manual + RPM).
+        let mut fan_mode_written = false;
+        let mut custom_confirmed = false;
         let perf_result = match self.perf_mode {
-            PerfMode::Battery => command::set_perf_mode(device, crate::types::PerfMode::Battery),
-            PerfMode::Silent => command::set_perf_mode(device, crate::types::PerfMode::Silent),
-            PerfMode::Balanced => command::set_perf_mode(device, crate::types::PerfMode::Balanced),
-            PerfMode::Performance => {
-                command::set_perf_mode(device, crate::types::PerfMode::Performance)
-            }
-            PerfMode::Hyperboost => {
-                command::set_perf_mode(device, crate::types::PerfMode::Hyperboost)
-            }
-            // Confirmed: the boosts need Custom, and an EC that acknowledged the switch and
-            // ignored it would otherwise surface only as their "must be Custom" error.
             PerfMode::Custom(cpu_boost, gpu_boost) => {
-                command::set_perf_mode_confirmed(device, crate::types::PerfMode::Custom)
-                    .and_then(|_| command::set_cpu_boost(device, cpu_boost))
-                    .and_then(|_| command::set_gpu_boost(device, gpu_boost))
+                // Confirmed: the boosts need Custom, and an EC that acknowledged the switch
+                // and ignored it would otherwise surface only as their "must be Custom" error.
+                // When 0x0d82 confirmed Custom, send boosts directly without re-reading
+                // get_perf_mode twice; when 0x0d82 is unsupported, keep the checked setters.
+                let confirmed = if invalid_manual_rpm.is_some() {
+                    command::set_perf_and_fan_mode(
+                        device,
+                        crate::types::PerfMode::Custom,
+                        preserved_fan,
+                    )
+                    .and_then(|_| {
+                        command::confirm_perf_mode_read(
+                            device,
+                            crate::types::PerfMode::Custom,
+                            preserved_fan,
+                        )
+                    })
+                } else {
+                    command::set_perf_mode_confirmed_read(device, crate::types::PerfMode::Custom)
+                };
+                match confirmed {
+                    Ok(true) => {
+                        custom_confirmed = true;
+                        command::send_cpu_boost(device, cpu_boost)
+                            .and_then(|_| command::send_gpu_boost(device, gpu_boost))
+                    }
+                    Ok(false) => command::set_cpu_boost(device, cpu_boost)
+                        .and_then(|_| command::set_gpu_boost(device, gpu_boost)),
+                    Err(e) => Err(e),
+                }
+            }
+            other => {
+                let wire = other.wire();
+                let res = if invalid_manual_rpm.is_some() {
+                    command::set_perf_and_fan_mode(device, wire, preserved_fan)
+                } else {
+                    command::set_perf_mode(device, wire)
+                };
+                if res.is_ok() && matches!(self.fan_speed, FanSpeed::Auto) {
+                    fan_mode_written = true;
+                }
+                res
             }
         };
         if let Err(e) = &perf_result {
@@ -466,18 +516,25 @@ impl DeviceState {
             } else {
                 MaxFanSpeedMode::Disable
             };
-            // The perf read is done here, outside `write_optional`: its errors keep their
-            // type, so a 0x05 to the perf read inside the setter recorded Max Fan as missing.
-            match command::get_perf_mode(device) {
-                Ok((crate::types::PerfMode::Custom, _)) => {
-                    write_optional(device, Optional::MaxFan, || {
-                        command::send_max_fan_speed_mode(device, mode)
-                    })
+            if custom_confirmed && perf_result.is_ok() {
+                // Custom was just confirmed above; skip the redundant get_perf_mode round trip.
+                write_optional(device, Optional::MaxFan, || {
+                    command::send_max_fan_speed_mode(device, mode)
+                })
+            } else {
+                // The perf read is done here, outside `write_optional`: its errors keep their
+                // type, so a 0x05 to the perf read inside the setter recorded Max Fan as missing.
+                match command::get_perf_mode(device) {
+                    Ok((crate::types::PerfMode::Custom, _)) => {
+                        write_optional(device, Optional::MaxFan, || {
+                            command::send_max_fan_speed_mode(device, mode)
+                        })
+                    }
+                    Ok((other, _)) => Err(anyhow::anyhow!(
+                        "Performance mode must be Custom for Max Fan, read {other:?}"
+                    )),
+                    Err(e) => Err(e),
                 }
-                Ok((other, _)) => Err(anyhow::anyhow!(
-                    "Performance mode must be Custom for Max Fan, read {other:?}"
-                )),
-                Err(e) => Err(e),
             }
         } else {
             Ok(())
@@ -492,6 +549,9 @@ impl DeviceState {
         // confirm read had passed (0x029F 2026-11-15, an app rule's revert to Balanced left
         // Performance). After a failed perf write, keep the mode the EC reports.
         let set_fan = |mode: FanMode| {
+            if fan_mode_written {
+                return Ok(());
+            }
             if perf_result.is_ok() {
                 command::set_perf_and_fan_mode(device, self.wire_perf_mode(), mode)
             } else {
@@ -500,17 +560,9 @@ impl DeviceState {
         };
         let fan_result = match self.fan_speed {
             FanSpeed::Auto => set_fan(FanMode::Auto),
-            // Validate BEFORE switching the mode: a rejected RPM used to leave the fan in
-            // Manual at whatever set point the EC last held (possibly 4800) while the UI
-            // showed the rejected value.
-            FanSpeed::Manual(rpm)
-                if !rpm.is_multiple_of(100)
-                    || !(FAN_RPM_MIN_ANY..=FAN_RPM_MAX_ANY).contains(&rpm) =>
-            {
-                Err(anyhow::anyhow!(
-                    "manual fan {rpm} RPM is not representable; fan mode left unchanged"
-                ))
-            }
+            FanSpeed::Manual(rpm) if invalid_manual_rpm.is_some() => Err(anyhow::anyhow!(
+                "manual fan {rpm} RPM is not representable; fan mode left unchanged"
+            )),
             FanSpeed::Manual(rpm) => {
                 set_fan(FanMode::Manual).and_then(|_| command::set_fan_rpm(device, rpm, false))
             }
@@ -2745,6 +2797,64 @@ mod tests {
                 assert_eq!(args[3], FanMode::Auto as u8, "mode must not go Manual");
             }
         }
+    }
+
+    #[test]
+    fn an_unrepresentable_manual_rpm_preserves_existing_manual_fan_mode() {
+        let mock = crate::transport::MockTransport::with_responder(|req| {
+            let mut p = crate::packet::Packet::new(req.command(), req.get_args());
+            if req.command() == 0x0d82 {
+                p.set_args(&[
+                    0,
+                    req.get_args()[1],
+                    crate::types::PerfMode::Balanced as u8,
+                    FanMode::Manual as u8,
+                ]);
+            }
+            p
+        });
+        let s = dstate(PerfMode::Silent, FanSpeed::Manual(2050), 0);
+        let err = s.apply(&mock).unwrap_err();
+        assert!(err.to_string().contains("not representable"), "{err}");
+        let mode_writes: Vec<u8> = mock
+            .sent()
+            .into_iter()
+            .filter(|(c, _)| *c == 0x0d02)
+            .map(|(_, a)| a[3])
+            .collect();
+        assert!(!mode_writes.is_empty());
+        assert!(
+            mode_writes.iter().all(|&f| f == FanMode::Manual as u8),
+            "existing Manual fan mode must not be dropped to Auto: {mode_writes:?}"
+        );
+    }
+
+    #[test]
+    fn confirmed_custom_apply_skips_redundant_perf_reads_before_boosts_and_max_fan() {
+        let mock = crate::transport::MockTransport::with_responder(|req| {
+            let mut p = crate::packet::Packet::new(req.command(), req.get_args());
+            if req.command() == 0x0d82 {
+                p.set_args(&[
+                    0,
+                    req.get_args()[1],
+                    crate::types::PerfMode::Custom as u8,
+                    FanMode::Auto as u8,
+                ]);
+            }
+            p
+        });
+        let mut s = dstate(
+            PerfMode::Custom(CpuBoost::Boost, GpuBoost::High),
+            FanSpeed::Auto,
+            0,
+        );
+        s.max_fan = true;
+        s.apply_perf_fan_logo(&mock).unwrap();
+        let perf_reads = mock.sent().iter().filter(|(c, _)| *c == 0x0d82).count();
+        assert_eq!(
+            perf_reads, 2,
+            "only the single 2-zone confirm read should run after Custom write"
+        );
     }
 
     #[test]

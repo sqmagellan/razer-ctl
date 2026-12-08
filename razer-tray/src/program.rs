@@ -57,13 +57,16 @@ const TOOLTIP_MAX_UTF16: usize = 63;
 /// completely invisible: the tray would keep displaying a stale tooltip forever with
 /// nothing in the log to say why. If `Shell_NotifyIcon` ever refuses the modify, we want
 /// to know once rather than never.
-pub fn set_tooltip_logged(tray_icon: &tray_icon::TrayIcon, tooltip: &str) {
+pub fn set_tooltip_logged(tray_icon: &tray_icon::TrayIcon, tooltip: &str) -> bool {
     if let Err(e) = tray_icon.set_tooltip(Some(tooltip)) {
         use std::sync::atomic::{AtomicBool, Ordering};
         static LOGGED: AtomicBool = AtomicBool::new(false);
         if !LOGGED.swap(true, Ordering::Relaxed) {
             log::warn!("set_tooltip rejected by the shell: {e:?}");
         }
+        false
+    } else {
+        true
     }
 }
 
@@ -271,6 +274,13 @@ pub struct ProgramState {
     charger_unsupported: bool,
     /// A failed charger read has been logged since the last good one.
     charger_failure_logged: bool,
+    /// Periodic charger polling is intentionally paused while idle (so HID reads don't
+    /// wake the keyboard backlight when always_on is off); holds the last confirmed
+    /// reading without expiring at CHARGER_FRESH.
+    charger_paused: bool,
+    /// Follow-up charger read scheduled after `PBT_APMPOWERSTATUSCHANGE` in case `0x078c`
+    /// lagged the Windows notification.
+    charger_settle_recheck: Option<std::time::Instant>,
     /// Since when the first charger read on this power source is awaited; the perf mode
     /// is held to Balanced meanwhile (see [`CHARGER_PENDING_MAX`]).
     charger_pending_since: Option<std::time::Instant>,
@@ -292,11 +302,19 @@ pub struct ProgramState {
     guard_notes: Vec<String>,
     /// The menu was built with the USB-C labels ("Performance (Balanced on USB-C)").
     menu_usb_c: bool,
-    /// The USB-C charger and the held mode last notified about; `None` while nothing is held.
-    /// A notice goes out when this changes to something held: once per plug or pick.
-    notice_key: Option<PerfMode>,
+    /// The USB-C charger and the held mode (by wire discriminant, so Custom boost
+    /// tweaks don't re-fire the same toast) last notified about; `None` while nothing
+    /// is held.
+    notice_key: Option<librazer::types::PerfMode>,
     /// Failed tries at showing the pending notice.
     notice_tries: u8,
+    /// Config was adopted on disk (e.g. during `persist()`) and the shown tray menu
+    /// should be rebuilt once.
+    pub menu_dirty: bool,
+    /// Last icon index and tooltip pushed to Windows, so `refresh_ui` skips
+    /// redundant GDI HICON creation and Shell_NotifyIconW calls when unchanged.
+    last_icon_idx: Option<usize>,
+    last_tooltip: Option<String>,
     /// Test hook: make the next menu build fail.
     #[cfg(test)]
     fail_menu_build: bool,
@@ -425,6 +443,8 @@ impl ProgramState {
             charger_next: None,
             charger_unsupported: false,
             charger_failure_logged: false,
+            charger_paused: false,
+            charger_settle_recheck: None,
             charger_pending_since: None,
             fan_guard_on: config.fan_guard,
             fan_guard_limits: limits,
@@ -438,6 +458,9 @@ impl ProgramState {
             menu_usb_c: false,
             notice_key: None,
             notice_tries: 0,
+            menu_dirty: false,
+            last_icon_idx: None,
+            last_tooltip: None,
             #[cfg(test)]
             fail_menu_build: false,
         })
@@ -493,6 +516,7 @@ impl ProgramState {
                 self.event_handlers = h;
                 self.menu_base = base;
                 self.menu_usb_c = self.weak_charger().is_some();
+                self.menu_dirty = false;
                 if let Some(tray) = tray_icon {
                     tray.set_menu(Some(Box::new(self.menu.clone())));
                 }
@@ -759,11 +783,13 @@ impl ProgramState {
     /// The held mode the user should be told about now: on a USB-C charger, the picked
     /// mode (profile or rule) when the charger holds it to Balanced. `None` otherwise. The
     /// pending re-read of the charger is `Err`: no news, so nothing changes.
-    fn notice_want(&self) -> Result<Option<PerfMode>, ()> {
+    fn notice_want(&self) -> Result<Option<librazer::types::PerfMode>, ()> {
         let intent = self.intent().perf_mode;
         match self.charger_hold() {
             Some(ChargerHold::Pending) => Err(()),
-            Some(ChargerHold::UsbC(_)) => Ok(guard::weak_charger_perf(intent).map(|_| intent)),
+            Some(ChargerHold::UsbC(_)) => {
+                Ok(guard::weak_charger_perf(intent).map(|_| intent.wire()))
+            }
             None => Ok(None),
         }
     }
@@ -778,7 +804,7 @@ impl ProgramState {
         if want == self.notice_key {
             return None;
         }
-        let Some(mode) = want else {
+        let Some(_) = want else {
             self.notice_key = None;
             self.notice_tries = 0;
             return None;
@@ -798,7 +824,7 @@ impl ProgramState {
         };
         Some(format!(
             "USB-C charger{watts}: running Balanced. {} comes back on the Razer charger.",
-            perf_name(mode)
+            perf_name(self.intent().perf_mode)
         ))
     }
 
@@ -814,15 +840,16 @@ impl ProgramState {
     }
 
     /// The USB-C charger the clamp is holding the perf mode for, if it is: the guard on,
-    /// plugged in, and the EC's last reading (no older than [`CHARGER_FRESH`]) a USB-C one.
-    /// A model that can't report its charger, or a read that keeps failing, is never
-    /// clamped: the tray then behaves as it did before the guard.
+    /// plugged in, and the EC's last reading a USB-C one. While reads are succeeding (or
+    /// intentionally paused while idle so the keyboard backlight can dim), a confirmed
+    /// reading stands until power status changes; once a read fails, the last reading
+    /// expires after [`CHARGER_FRESH`].
     pub fn weak_charger(&self) -> Option<PowerSource> {
         if !self.weak_charger_guard || !self.ac_power {
             return None;
         }
         self.charger
-            .filter(|(_, at)| at.elapsed() <= CHARGER_FRESH)
+            .filter(|(_, at)| self.charger_paused || at.elapsed() <= CHARGER_FRESH)
             .map(|(source, _)| source)
             .filter(|source| guard::is_weak_charger(*source))
     }
@@ -834,6 +861,37 @@ impl ProgramState {
             && self.ac_power
             && !self.charger_unsupported
             && self.charger_next.is_none_or(|next| now >= next)
+    }
+
+    /// Whether an idle poll may be skipped (we already have a confirmed reading, no
+    /// immediate or post-swap settle re-read is outstanding, nothing is pending, and
+    /// the last read succeeded).
+    pub fn charger_can_pause_idle(&self) -> bool {
+        self.charger.is_some()
+            && self.charger_next.is_some()
+            && self.charger_settle_recheck.is_none()
+            && self.charger_pending_since.is_none()
+            && !self.charger_failure_logged
+    }
+
+    /// Mark periodic charger polling as intentionally paused while idle so a confirmed
+    /// USB-C hold does not expire at [`CHARGER_FRESH`].
+    pub fn pause_idle_charger_poll(&mut self) {
+        if self.charger_can_pause_idle() {
+            self.charger_paused = true;
+        }
+    }
+
+    /// Trigger an immediate charger re-read on `PBT_APMPOWERSTATUSCHANGE` (e.g. barrel <->
+    /// USB-C swap where AC stayed true), plus a settle follow-up at `settle_at` in case
+    /// `0x078c` has not yet updated. Keeps any paused USB-C hold intact until a replacement
+    /// reading arrives so a deferred read never drops the clamp early.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn request_charger_read(&mut self, settle_at: std::time::Instant) {
+        if self.weak_charger_guard && self.ac_power && !self.charger_unsupported {
+            self.charger_next = None;
+            self.charger_settle_recheck = Some(settle_at);
+        }
     }
 
     /// Read the charger from the EC and take the reading in; rebuild the menu when what
@@ -853,7 +911,14 @@ impl ProgramState {
     /// first failure since a good read, and a model without the command (once).
     pub fn note_charger(&mut self, read: Result<PowerSource>, now: std::time::Instant) -> bool {
         let before = self.charger_hold();
-        self.charger_next = Some(now + CHARGER_EVERY);
+        self.charger_paused = false;
+        self.charger_next = match self.charger_settle_recheck {
+            Some(at) if now < at => Some(at),
+            _ => {
+                self.charger_settle_recheck = None;
+                Some(now + CHARGER_EVERY)
+            }
+        };
         match read {
             Ok(source) => {
                 if self.charger.map(|(s, _)| s) != Some(source) {
@@ -900,6 +965,8 @@ impl ProgramState {
     /// next read waits until `read_at`, after the EC has settled.
     pub fn charger_power_changed(&mut self, read_at: std::time::Instant) {
         self.charger = None;
+        self.charger_paused = false;
+        self.charger_settle_recheck = None;
         self.charger_next = Some(read_at);
         // Plugged in: held to Balanced until that read answers. Unplugged: nothing to hold.
         self.charger_pending_since = None;
@@ -1010,21 +1077,19 @@ impl ProgramState {
         self.refresh_ec_temps(device, now);
     }
 
-    /// The GPU's observation for the fan guard, and whether the dGPU is known asleep.
+    /// The GPU observations (driver, EC) for the fan guard, and whether the dGPU is known asleep.
     ///
+    /// Driver and EC readings are returned separately so [`FanGuard`] keeps an independent
+    /// [`Track`] for each source and their timestamps never overwrite or stall each other.
     /// - Asleep (Windows' PnP power state says D3): no reading, and that counts as cool.
-    /// - Awake: the higher of Windows' reading (D3DKMT or `nvidia-smi`) and the EC's GPU
-    ///   byte, which runs 1-2 °C under the driver on `0x029F`, each with the time it was
-    ///   taken. When Windows has none, the EC byte alone.
-    /// - Unknown (no NVIDIA dGPU found, or not yet polled): Windows' reading only. The EC's
-    ///   byte means nothing on a machine without a dGPU awake to report.
+    /// - Awake: both fresh readings are forwarded.
+    /// - Unknown (no NVIDIA dGPU found, or not yet polled): driver reading only.
     fn gpu_observation(
         now: std::time::Instant,
         asleep: Option<bool>,
         driver: Option<(u32, std::time::Instant)>,
         ec: Option<(u8, std::time::Instant)>,
-    ) -> (Option<Observation>, bool) {
-        // Stale ones out first: an old hot EC byte must not hide a fresh driver reading.
+    ) -> (Option<Observation>, Option<Observation>, bool) {
         let fresh =
             |at: std::time::Instant| now.saturating_duration_since(at) <= guard::FAN_GUARD_STALE;
         let driver = driver
@@ -1037,12 +1102,9 @@ impl ProgramState {
             .filter(|&(_, at)| fresh(at))
             .map(|(c, at)| Observation { c, at });
         match asleep {
-            Some(true) => (None, true),
-            Some(false) => match (driver, ec) {
-                (Some(d), Some(e)) => (Some(if e.c > d.c { e } else { d }), false),
-                (d, e) => (d.or(e), false),
-            },
-            None => (driver, false),
+            Some(true) => (None, None, true),
+            Some(false) => (driver, ec, false),
+            None => (driver, None, false),
         }
     }
 
@@ -1063,7 +1125,7 @@ impl ProgramState {
             .ec_temps
             .and_then(|(t, at)| t.cpu_c.map(|c| Observation { c, at }));
         let ec_gpu = self.ec_temps.and_then(|(t, at)| t.gpu_c.map(|c| (c, at)));
-        let (gpu, gpu_asleep) = Self::gpu_observation(
+        let (gpu, gpu_ec, gpu_asleep) = Self::gpu_observation(
             now,
             crate::platform::dgpu_asleep(),
             crate::platform::gpu_temperature_sample(),
@@ -1072,6 +1134,7 @@ impl ProgramState {
         let reading = GuardReading {
             cpu,
             gpu,
+            gpu_ec,
             gpu_asleep,
         };
         let limits = self.fan_guard_limits;
@@ -1315,6 +1378,9 @@ impl ProgramState {
             DiskState::Edited(disk) => {
                 log::info!("config changed on disk; reloading it");
                 self.adopt_config(*disk);
+                if self.mode().writes_config() {
+                    self.sync_windows_power_mode(self.target().perf_mode);
+                }
                 self.rebuild_menu(Some(tray_icon));
                 true
             }
@@ -1347,7 +1413,7 @@ impl ProgramState {
             }
         }
         self.app_profiles = disk.app_profiles;
-        self.rebuild_menu(None);
+        self.menu_dirty = true;
     }
 
     /// A "Game rules" check mark: turn that rule on or off and save it. The next process
@@ -1547,6 +1613,17 @@ impl ProgramState {
         Ok(out)
     }
 
+    fn icon_index(&self) -> usize {
+        match self.observed.perf_mode {
+            PerfMode::Battery => 0,
+            PerfMode::Silent => 1,
+            PerfMode::Balanced => 2,
+            PerfMode::Performance => 3,
+            PerfMode::Hyperboost => 4,
+            PerfMode::Custom(_, _) => 5,
+        }
+    }
+
     pub fn icon(&self) -> tray_icon::Icon {
         // Raw RGBA baked by build.rs -- no runtime image decoder, so the `image` crate
         // stays out of the shipped binary entirely (see build.rs for why). Each blob is
@@ -1562,16 +1639,8 @@ impl ProgramState {
             include_bytes!(concat!(env!("OUT_DIR"), "/icon-brown.rgba")), // 5 Custom
         ];
 
-        let idx = match self.observed.perf_mode {
-            PerfMode::Battery => 0,
-            PerfMode::Silent => 1,
-            PerfMode::Balanced => 2,
-            PerfMode::Performance => 3,
-            PerfMode::Hyperboost => 4,
-            PerfMode::Custom(_, _) => 5,
-        };
-        // from_rgba wants an owned Vec; this is a 16 KiB copy on a path that runs at most
-        // a few times a second, and it replaces a full PNG decode.
+        let idx = self.icon_index();
+        // from_rgba wants an owned Vec; only called when the perf mode color changes.
         tray_icon::Icon::from_rgba(ICON_RGBA[idx].to_vec(), ICON_EDGE, ICON_EDGE)
             .expect("baked icon is ICON_EDGE^2 RGBA by construction")
     }
@@ -1709,13 +1778,22 @@ impl ProgramState {
         }
     }
 
-    /// Re-render icon and tooltip from `observed`.
-    pub fn refresh_ui(&self, tray_icon: &tray_icon::TrayIcon) {
-        if let Err(e) = tray_icon.set_icon(Some(self.icon())) {
-            log::warn!("set_icon failed: {e:?}");
+    /// Re-render icon and tooltip from `observed`, skipping OS updates when unchanged.
+    pub fn refresh_ui(&mut self, tray_icon: &tray_icon::TrayIcon) {
+        let idx = self.icon_index();
+        if self.last_icon_idx != Some(idx) {
+            if let Err(e) = tray_icon.set_icon(Some(self.icon())) {
+                log::warn!("set_icon failed: {e:?}");
+            } else {
+                self.last_icon_idx = Some(idx);
+            }
         }
         if let Ok(tooltip) = self.tooltip() {
-            set_tooltip_logged(tray_icon, &tooltip);
+            if self.last_tooltip.as_deref() != Some(tooltip.as_str())
+                && set_tooltip_logged(tray_icon, &tooltip)
+            {
+                self.last_tooltip = Some(tooltip);
+            }
         }
     }
 
@@ -2572,29 +2650,30 @@ mod tests {
         // Asleep: nothing to read, and cool.
         assert_eq!(
             ProgramState::gpu_observation(t, Some(true), driver, ec),
-            (None, true)
+            (None, None, true)
         );
-        // Awake: the higher of the two; the EC byte alone when Windows has none.
-        let (o, asleep) = ProgramState::gpu_observation(t, Some(false), driver, Some((70, t)));
-        assert_eq!((o.map(|o| o.c), asleep), (Some(70), false));
-        let (o, _) = ProgramState::gpu_observation(t, Some(false), driver, ec);
-        assert_eq!(o.map(|o| o.c), Some(62));
-        let (o, _) = ProgramState::gpu_observation(t, Some(false), None, ec);
-        assert_eq!(o.map(|o| o.c), Some(60));
+        // Awake: driver and EC forwarded as separate tracks.
+        let (d, e, asleep) = ProgramState::gpu_observation(t, Some(false), driver, Some((70, t)));
+        assert_eq!(
+            (d.map(|o| o.c), e.map(|o| o.c), asleep),
+            (Some(62), Some(70), false)
+        );
+        let (d, e, _) = ProgramState::gpu_observation(t, Some(false), None, ec);
+        assert_eq!((d, e.map(|o| o.c)), (None, Some(60)));
         // Unknown (no NVIDIA dGPU found): Windows only, never the EC byte.
         assert_eq!(
             ProgramState::gpu_observation(t, None, None, ec),
-            (None, false)
+            (None, None, false)
         );
-        let (o, _) = ProgramState::gpu_observation(t, None, driver, ec);
-        assert_eq!(o.map(|o| o.c), Some(62));
-        // A stale EC byte, however hot, gives way to a fresh driver reading.
+        let (d, e, _) = ProgramState::gpu_observation(t, None, driver, ec);
+        assert_eq!((d.map(|o| o.c), e), (Some(62), None));
+        // A stale EC byte is filtered out without hiding a fresh driver reading.
         let late = t + guard::FAN_GUARD_STALE + std::time::Duration::from_secs(1);
-        let (o, _) =
+        let (d, e, _) =
             ProgramState::gpu_observation(late, Some(false), Some((88, late)), Some((90, t)));
-        assert_eq!(o.map(|o| o.c), Some(88));
-        let (o, _) = ProgramState::gpu_observation(late, Some(false), None, Some((90, t)));
-        assert_eq!(o, None);
+        assert_eq!((d.map(|o| o.c), e), (Some(88), None));
+        let (d, e, _) = ProgramState::gpu_observation(late, Some(false), None, Some((90, t)));
+        assert_eq!((d, e), (None, None));
     }
 
     #[test]
@@ -2825,6 +2904,72 @@ mod tests {
         assert_eq!(
             state.ac_state, seen,
             "the reset adopts, it does not push defaults"
+        );
+    }
+
+    #[test]
+    fn paused_idle_charger_poll_keeps_usbc_hold_until_power_status_changes() {
+        let now = std::time::Instant::now();
+        let mut state = guarded_state(
+            "charger-idle-pause",
+            DeviceState {
+                perf_mode: PerfMode::Performance,
+                ..DeviceState::default()
+            },
+        );
+        state.note_charger(usb_c_65w(), now);
+        assert!(state.charger_can_pause_idle());
+        state.pause_idle_charger_poll();
+        if let Some(old) = now.checked_sub(CHARGER_FRESH + std::time::Duration::from_secs(10)) {
+            state.charger = Some((usb_c_65w().unwrap(), old));
+            assert!(
+                state.weak_charger().is_some(),
+                "confirmed reading stands while idle polling is paused"
+            );
+        }
+        // A power-status notification schedules an immediate read and a settle follow-up
+        // without dropping the existing USB-C clamp before the replacement read lands.
+        let settle = now + std::time::Duration::from_secs(5);
+        state.request_charger_read(settle);
+        assert!(
+            state.weak_charger().is_some(),
+            "hold stays intact while replacement read is pending/deferred"
+        );
+        assert!(!state.charger_can_pause_idle());
+        assert!(state.charger_read_due(now));
+
+        // First read after notification still schedules the settle follow-up.
+        state.note_charger(usb_c_65w(), now);
+        assert!(
+            !state.charger_can_pause_idle(),
+            "settle follow-up still outstanding"
+        );
+        assert!(!state.charger_read_due(now));
+        assert!(state.charger_read_due(settle));
+        // After the settle read completes, idle pausing is allowed again.
+        state.note_charger(usb_c_65w(), settle);
+        assert!(state.charger_can_pause_idle());
+    }
+
+    #[test]
+    fn custom_boost_change_does_not_repeat_the_usbc_notice() {
+        use librazer::types::{CpuBoost, GpuBoost};
+        let now = std::time::Instant::now();
+        let mut state = guarded_state(
+            "charger-notice-custom",
+            DeviceState {
+                perf_mode: PerfMode::Custom(CpuBoost::High, GpuBoost::High),
+                ..DeviceState::default()
+            },
+        );
+        state.note_charger(usb_c_65w(), now);
+        assert!(state.charger_notice().is_some());
+        state.notice_shown(true);
+        state.ac_state.perf_mode = PerfMode::Custom(CpuBoost::Boost, GpuBoost::Medium);
+        assert_eq!(
+            state.charger_notice(),
+            None,
+            "same Custom mode wire discriminant should not re-notify"
         );
     }
 }

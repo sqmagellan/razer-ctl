@@ -653,7 +653,8 @@ pub fn build(
                     ..*dstate
                 },
             );
-            CheckMenuItem::with_id(id, label, true, dstate.battery_care == *mode, None)
+            let checked = dstate.battery_care == *mode;
+            CheckMenuItem::with_id(id, label, !checked, checked, None)
         })
         .collect();
 

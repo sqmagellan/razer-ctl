@@ -136,6 +136,12 @@ impl Device {
                 None => None,
             };
             let sent = device.send_feature_report(&probe).is_ok();
+            if sent {
+                // Drain the 0x0084 reply so it does not sit in the HID queue for
+                // the first real exchange after open.
+                let mut drain = [0u8; 1 + std::mem::size_of::<Packet>()];
+                let _ = device.get_feature_report(&mut drain);
+            }
             drop(held);
             if sent {
                 return Ok(Device {
@@ -361,6 +367,7 @@ impl Device {
             crate::matching::FALLBACK_FAN_RPM_RANGE
         );
         let mut last_err = None;
+        let mut last_transport_err = None;
         // Every Razer device on the machine is in `pid_list`, an attached mouse included,
         // and the probe in `Device::new` accepts one of those too. See
         // `fallback_pid_order` for why the order matters.
@@ -372,8 +379,17 @@ impl Device {
                     );
                     return Ok(device.learning_unsupported());
                 }
+                // Keep trying remaining candidate PIDs, but preserve any transient
+                // HID-lock / transport error if none succeed instead of collapsing
+                // it into a non-retryable NoControlInterface (exit 3).
+                Err(e) if e.downcast_ref::<TransportError>().is_some() => {
+                    last_transport_err = Some(e);
+                }
                 Err(e) => last_err = Some(e),
             }
+        }
+        if let Some(e) = last_transport_err {
+            return Err(e);
         }
 
         Err(anyhow::Error::new(DetectError::NoControlInterface {

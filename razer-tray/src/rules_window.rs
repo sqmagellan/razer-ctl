@@ -246,9 +246,9 @@ mod win {
     use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         DialogBoxIndirectParamW, EndDialog, GetDlgItem, GetWindowLongPtrW, GetWindowTextLengthW,
-        GetWindowTextW, KillTimer, MessageBoxW, SendMessageW, SetForegroundWindow, SetTimer,
-        SetWindowLongPtrW, SetWindowTextW, ShowWindow, DLGTEMPLATE, GWLP_USERDATA, IDYES,
-        MB_ICONWARNING, MB_OK, MB_YESNO, MESSAGEBOX_STYLE, SW_HIDE, SW_SHOW,
+        GetWindowTextW, IsIconic, KillTimer, MessageBoxW, SendMessageW, SetForegroundWindow,
+        SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, DLGTEMPLATE, GWLP_USERDATA, IDYES,
+        MB_ICONWARNING, MB_OK, MB_YESNO, MESSAGEBOX_STYLE, SW_HIDE, SW_RESTORE, SW_SHOW,
     };
 
     // Window styles, messages and notifications, as plain numbers (winuser.h, commctrl.h).
@@ -489,7 +489,11 @@ mod win {
             let mut shared = link.shared();
             if let Some(hwnd) = shared.window {
                 unsafe {
-                    let _ = SetForegroundWindow(HWND(hwnd));
+                    let h = HWND(hwnd);
+                    if IsIconic(h).as_bool() {
+                        let _ = ShowWindow(h, SW_RESTORE);
+                    }
+                    let _ = SetForegroundWindow(h);
                 }
                 return;
             }
@@ -604,6 +608,13 @@ mod win {
     }
 
     unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            list_proc_inner(hwnd, msg, wp, lp)
+        }))
+        .unwrap_or(0)
+    }
+
+    unsafe fn list_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
         match msg {
             WM_INITDIALOG => {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, lp.0);
@@ -656,6 +667,9 @@ mod win {
                 let Some(c) = ctx::<ListCtx>(hwnd) else {
                     return 0;
                 };
+                if lp.0 == 0 {
+                    return 0;
+                }
                 let hdr = &*(lp.0 as *const NmHdr);
                 if hdr.id_from != ID_LIST as usize {
                     return 0;
@@ -1117,6 +1131,13 @@ mod win {
     }
 
     unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            edit_proc_inner(hwnd, msg, wp, lp)
+        }))
+        .unwrap_or(0)
+    }
+
+    unsafe fn edit_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
         match msg {
             WM_INITDIALOG => {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, lp.0);

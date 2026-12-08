@@ -44,6 +44,8 @@ pub const READS: &[Read] = &[
     read("lights always on", 0x0084, &[0, 0]),
     read("EC temperatures", 0x0d85, &[0, 0, 0]),
     read("power source", 0x078c, &[0, 0]),
+    read("SKU hardware config", 0x0d8f, &[0]),
+    read("Mini-LED panel mode", 0x0d8e, &[0]),
 ];
 
 /// Actual fan speed is read in rounds: one round can't tell a lone-zone bogus read

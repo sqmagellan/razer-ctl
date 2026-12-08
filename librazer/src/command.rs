@@ -46,18 +46,22 @@ fn _set_perf_mode(
     })
 }
 
-fn _set_boost(device: &impl HidTransport, cluster: Cluster, boost: u8) -> Result<()> {
+fn _send_boost(device: &impl HidTransport, cluster: Cluster, boost: u8) -> Result<()> {
     let args = &[0x01, cluster as u8, boost];
-    ensure!(
-        get_perf_mode(device)?.0 == PerfMode::Custom,
-        "Performance mode must be {:?}",
-        PerfMode::Custom
-    );
     ensure!(device
         .send(Packet::new(0x0d07, args))?
         .get_args()
         .starts_with(args));
     Ok(())
+}
+
+fn _set_boost(device: &impl HidTransport, cluster: Cluster, boost: u8) -> Result<()> {
+    ensure!(
+        get_perf_mode(device)?.0 == PerfMode::Custom,
+        "Performance mode must be {:?}",
+        PerfMode::Custom
+    );
+    _send_boost(device, cluster, boost)
 }
 
 fn _get_boost(device: &impl HidTransport, cluster: Cluster) -> Result<u8> {
@@ -121,6 +125,16 @@ pub fn set_cpu_boost(device: &impl HidTransport, boost: CpuBoost) -> Result<()> 
 
 pub fn set_gpu_boost(device: &impl HidTransport, boost: GpuBoost) -> Result<()> {
     _set_boost(device, Cluster::Gpu, boost as u8)
+}
+
+/// Write CPU boost directly, for a caller that has already confirmed Custom mode.
+pub fn send_cpu_boost(device: &impl HidTransport, boost: CpuBoost) -> Result<()> {
+    _send_boost(device, Cluster::Cpu, boost as u8)
+}
+
+/// Write GPU boost directly, for a caller that has already confirmed Custom mode.
+pub fn send_gpu_boost(device: &impl HidTransport, boost: GpuBoost) -> Result<()> {
+    _send_boost(device, Cluster::Gpu, boost as u8)
 }
 
 pub fn get_cpu_boost(device: &impl HidTransport) -> Result<CpuBoost> {
@@ -313,10 +327,20 @@ pub fn confirm_perf_mode(
     perf_mode: PerfMode,
     fan_mode: FanMode,
 ) -> Result<()> {
+    confirm_perf_mode_read(device, perf_mode, fan_mode).map(|_| ())
+}
+
+/// Like [`confirm_perf_mode`], returning `Ok(true)` when `0x0d82` confirmed the mode and
+/// `Ok(false)` when `0x0d82` answered `0x05` (not supported).
+pub(crate) fn confirm_perf_mode_read(
+    device: &impl HidTransport,
+    perf_mode: PerfMode,
+    fan_mode: FanMode,
+) -> Result<bool> {
     let wanted = (perf_mode, fan_mode);
     let mut read = match get_perf_mode(device) {
         Ok(read) => read,
-        Err(e) if crate::error::is_not_supported(&e) => return Ok(()),
+        Err(e) if crate::error::is_not_supported(&e) => return Ok(false),
         Err(e) => return Err(e),
     };
     if read != wanted {
@@ -324,7 +348,7 @@ pub fn confirm_perf_mode(
         read = get_perf_mode(device)?;
     }
     if read == wanted {
-        Ok(())
+        Ok(true)
     } else {
         Err(anyhow::Error::new(crate::error::PerfNotApplied {
             wanted,
@@ -336,8 +360,16 @@ pub fn confirm_perf_mode(
 /// [`set_perf_mode`], then [`confirm_perf_mode`]. A perf mode write also sets the fan to
 /// Auto.
 pub fn set_perf_mode_confirmed(device: &impl HidTransport, perf_mode: PerfMode) -> Result<()> {
+    set_perf_mode_confirmed_read(device, perf_mode).map(|_| ())
+}
+
+/// Like [`set_perf_mode_confirmed`], returning whether `0x0d82` confirmed the write.
+pub(crate) fn set_perf_mode_confirmed_read(
+    device: &impl HidTransport,
+    perf_mode: PerfMode,
+) -> Result<bool> {
     set_perf_mode(device, perf_mode)?;
-    confirm_perf_mode(device, perf_mode, FanMode::Auto)
+    confirm_perf_mode_read(device, perf_mode, FanMode::Auto)
 }
 
 /// [`set_fan_mode`], then [`confirm_perf_mode`].

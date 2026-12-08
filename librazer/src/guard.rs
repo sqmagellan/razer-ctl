@@ -178,6 +178,9 @@ pub struct Observation {
 pub struct GuardReading {
     pub cpu: Option<Observation>,
     pub gpu: Option<Observation>,
+    /// EC's GPU temperature (`0x0d85`), tracked separately from the Windows driver
+    /// reading so their timestamps never overwrite or stall each other.
+    pub gpu_ec: Option<Observation>,
     pub gpu_asleep: bool,
 }
 
@@ -281,6 +284,7 @@ pub struct FanGuard {
     engaged: bool,
     cpu: Track,
     gpu: Track,
+    gpu_ec: Track,
     /// Since when the dGPU has been known asleep with no reading (counts as cool after
     /// [`FAN_GUARD_COOL_HOLD`]).
     gpu_asleep_since: Option<Instant>,
@@ -324,23 +328,33 @@ impl FanGuard {
     ) -> Option<FanGuardChange> {
         self.cpu.see(reading.cpu, now, limits.cpu_cool_c);
         self.gpu.see(reading.gpu, now, limits.gpu_cool_c);
+        self.gpu_ec.see(reading.gpu_ec, now, limits.gpu_cool_c);
         // A dGPU known asleep has no temperature, whatever was read before it slept.
         let cpu_c = self.cpu.fresh_c(now);
-        let gpu_c = (!reading.gpu_asleep)
+        let gpu_drv_c = (!reading.gpu_asleep)
             .then(|| self.gpu.fresh_c(now))
             .flatten();
+        let gpu_ec_c = (!reading.gpu_asleep)
+            .then(|| self.gpu_ec.fresh_c(now))
+            .flatten();
+        let gpu_c = match (gpu_drv_c, gpu_ec_c) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
         if reading.gpu_asleep {
             self.gpu_asleep_since.get_or_insert(now);
         } else {
             self.gpu_asleep_since = None;
         }
         let hot_cpu = cpu_c.is_some_and(|c| c >= limits.cpu_hot_c);
-        let hot_gpu = gpu_c.is_some_and(|c| c >= limits.gpu_hot_c);
+        let hot_gpu = gpu_drv_c.is_some_and(|c| c >= limits.gpu_hot_c);
+        let hot_gpu_ec = gpu_ec_c.is_some_and(|c| c >= limits.gpu_hot_c);
         if !self.engaged {
-            if hot_cpu || hot_gpu {
+            if hot_cpu || hot_gpu || hot_gpu_ec {
                 self.engaged = true;
                 self.cpu.hot = hot_cpu;
                 self.gpu.hot = hot_gpu;
+                self.gpu_ec.hot = hot_gpu_ec;
                 self.blind_logged = false;
                 return Some(FanGuardChange::Engaged { cpu_c, gpu_c });
             }
@@ -348,6 +362,7 @@ impl FanGuard {
         }
         self.cpu.hot |= hot_cpu;
         self.gpu.hot |= hot_gpu;
+        self.gpu_ec.hot |= hot_gpu_ec;
 
         let verdict =
             |track: &Track, c: Option<u8>, cool_line: u8, asleep_for: Option<Duration>| {
@@ -370,9 +385,11 @@ impl FanGuard {
             .gpu_asleep_since
             .map(|since| now.saturating_duration_since(since));
         let v_cpu = verdict(&self.cpu, cpu_c, limits.cpu_cool_c, None);
-        let v_gpu = verdict(&self.gpu, gpu_c, limits.gpu_cool_c, asleep_for);
-        if v_cpu != Verdict::Hold && v_gpu != Verdict::Hold {
-            let blind = v_cpu == Verdict::GaveUp || v_gpu == Verdict::GaveUp;
+        let v_gpu = verdict(&self.gpu, gpu_drv_c, limits.gpu_cool_c, asleep_for);
+        let v_gpu_ec = verdict(&self.gpu_ec, gpu_ec_c, limits.gpu_cool_c, asleep_for);
+        if v_cpu != Verdict::Hold && v_gpu != Verdict::Hold && v_gpu_ec != Verdict::Hold {
+            let blind =
+                v_cpu == Verdict::GaveUp || v_gpu == Verdict::GaveUp || v_gpu_ec == Verdict::GaveUp;
             *self = FanGuard::default();
             return Some(if blind {
                 FanGuardChange::ReleasedBlind
@@ -382,7 +399,10 @@ impl FanGuard {
         }
         // A sensor that read hot and has gone quiet (not a sleeping dGPU): say so once.
         let silent = (self.cpu.hot && self.cpu.silent_for(now) > FAN_GUARD_STALE)
-            || (self.gpu.hot && asleep_for.is_none() && self.gpu.silent_for(now) > FAN_GUARD_STALE);
+            || (self.gpu.hot && asleep_for.is_none() && self.gpu.silent_for(now) > FAN_GUARD_STALE)
+            || (self.gpu_ec.hot
+                && asleep_for.is_none()
+                && self.gpu_ec.silent_for(now) > FAN_GUARD_STALE);
         if !silent {
             self.blind_logged = false;
         } else if !self.blind_logged {
@@ -484,6 +504,7 @@ mod tests {
         GuardReading {
             cpu: obs(cpu, at),
             gpu: gpu.and_then(|g| obs(g, at)),
+            gpu_ec: None,
             gpu_asleep: false,
         }
     }
@@ -595,6 +616,7 @@ mod tests {
             let r = GuardReading {
                 cpu,
                 gpu: obs(50, at(t0, s)),
+                gpu_ec: None,
                 gpu_asleep: false,
             };
             assert_eq!(g.update(at(t0, s), r, L), None, "{s}");
@@ -822,5 +844,142 @@ mod tests {
         let (l, note) = FanGuardLimits::from_config(None, Some(200));
         assert_eq!(l, FanGuardLimits::DEFAULT);
         assert!(note.is_some());
+    }
+
+    #[test]
+    fn driver_and_ec_gpu_tracks_do_not_stall_each_other() {
+        let t0 = Instant::now();
+        let mut g = FanGuard::default();
+        // Both driver and EC report hot GPU at t0.
+        let r0 = GuardReading {
+            cpu: Some(Observation { c: 50, at: t0 }),
+            gpu: Some(Observation {
+                c: L.gpu_hot_c,
+                at: t0,
+            }),
+            gpu_ec: Some(Observation {
+                c: L.gpu_hot_c,
+                at: t0,
+            }),
+            gpu_asleep: false,
+        };
+        assert!(matches!(
+            g.update(t0, r0, L),
+            Some(FanGuardChange::Engaged { .. })
+        ));
+        // Over 35 s, driver reports cool at newer timestamps while EC stays hot (or vice
+        // versa): neither track's newer timestamp drops the other track's older observation.
+        for s in [5, 10, 15, 20, 25, 30, 35] {
+            let t_drv = at(t0, s);
+            let t_ec = at(t0, s - 2);
+            let r = GuardReading {
+                cpu: Some(Observation { c: 50, at: t_drv }),
+                gpu: Some(Observation {
+                    c: L.gpu_cool_c - 5,
+                    at: t_drv,
+                }),
+                gpu_ec: Some(Observation {
+                    c: L.gpu_hot_c,
+                    at: t_ec,
+                }),
+                gpu_asleep: false,
+            };
+            assert_eq!(g.update(t_drv, r, L), None, "EC still hot at {s}s");
+            assert!(g.engaged());
+        }
+        // Now both cool for 30 s with staggered timestamps: guard releases.
+        let base = 40;
+        for step in [0, 10, 20, 30] {
+            let t_drv = at(t0, base + step);
+            let t_ec = at(t0, base + step - 1);
+            let r = GuardReading {
+                cpu: Some(Observation { c: 50, at: t_drv }),
+                gpu: Some(Observation {
+                    c: L.gpu_cool_c - 5,
+                    at: t_drv,
+                }),
+                gpu_ec: Some(Observation {
+                    c: L.gpu_cool_c - 5,
+                    at: t_ec,
+                }),
+                gpu_asleep: false,
+            };
+            let change = g.update(t_drv, r, L);
+            if step < 30 {
+                assert_eq!(change, None, "holding at +{step}s");
+            } else {
+                assert!(matches!(change, Some(FanGuardChange::Released { .. })));
+            }
+        }
+        assert!(!g.engaged());
+    }
+
+    #[test]
+    fn ec_cool_does_not_release_hot_driver_and_silent_hot_ec_holds_until_blind_release() {
+        let t0 = Instant::now();
+        let mut g = FanGuard::default();
+        // Driver hot, EC already cool at t0.
+        let r0 = GuardReading {
+            cpu: Some(Observation { c: 50, at: t0 }),
+            gpu: Some(Observation {
+                c: L.gpu_hot_c,
+                at: t0,
+            }),
+            gpu_ec: Some(Observation {
+                c: L.gpu_cool_c - 5,
+                at: t0,
+            }),
+            gpu_asleep: false,
+        };
+        assert!(matches!(
+            g.update(t0, r0, L),
+            Some(FanGuardChange::Engaged { .. })
+        ));
+        // EC keeps reporting cool for 40 s while driver stays hot: guard must hold.
+        for s in [10, 20, 30, 40] {
+            let r = GuardReading {
+                cpu: Some(Observation {
+                    c: 50,
+                    at: at(t0, s),
+                }),
+                gpu: Some(Observation {
+                    c: L.gpu_hot_c,
+                    at: at(t0, s - 2),
+                }),
+                gpu_ec: Some(Observation {
+                    c: L.gpu_cool_c - 5,
+                    at: at(t0, s),
+                }),
+                gpu_asleep: false,
+            };
+            assert_eq!(g.update(at(t0, s), r, L), None, "driver still hot at {s}s");
+        }
+        // dGPU sleeps for 30 s: releases both GPU tracks cleanly.
+        for s in [45, 55, 65] {
+            let r = GuardReading {
+                cpu: Some(Observation {
+                    c: 50,
+                    at: at(t0, s),
+                }),
+                gpu: None,
+                gpu_ec: None,
+                gpu_asleep: true,
+            };
+            assert_eq!(g.update(at(t0, s), r, L), None);
+        }
+        let r_rel = GuardReading {
+            cpu: Some(Observation {
+                c: 50,
+                at: at(t0, 75),
+            }),
+            gpu: None,
+            gpu_ec: None,
+            gpu_asleep: true,
+        };
+        assert!(matches!(
+            g.update(at(t0, 75), r_rel, L),
+            Some(FanGuardChange::Released { .. })
+        ));
+        assert!(!g.engaged());
     }
 }

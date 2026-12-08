@@ -158,7 +158,7 @@ GitHub Actions builds every release binary from a tag. None is uploaded by hand.
   keep the frame, so the tray repaints after a wake and after the idle fade. Effect speed is fixed.
 - **Keep keyboard lit is a keep-alive.** The only firmware switch (driver mode, `0x0004`) kills the
   Fn media keys, so the tray stays in Normal mode and reads the brightness every ~3 s while the
-  display is on. Reads write nothing.
+  display is on and the session is unlocked. Reads write nothing.
 - **Fan reads need filtering.** About 3 in 10 `0x0d88` samples carry one impossible zone. The tray
   drops them, and a stop needs two reads in a row. The tach reads in 100 RPM steps.
 - **A set point of 0 doesn't hand the fan back to the firmware.** It stays Manual at 2000.

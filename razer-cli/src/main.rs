@@ -15,7 +15,7 @@ use anyhow::{bail, Result};
 use clap::{arg, Command};
 use std::ffi::OsString;
 use std::process::Command as procCommand;
-use sysinfo::{ProcessExt, Signal, System, SystemExt};
+use sysinfo::{ProcessExt, ProcessRefreshKind, Signal, System, SystemExt};
 
 trait Cli: feature::Feature {
     fn cmd(&self) -> Option<Command> {
@@ -585,13 +585,10 @@ impl Cli for feature::Perf {
                     println!("CPU: {:?}", cpu_boost);
                     println!("GPU: {:?}", gpu_boost);
 
-                    if let (CpuBoost::Boost | CpuBoost::Overclock, GpuBoost::High) =
-                        (cpu_boost, gpu_boost)
-                    {
-                        println!(
-                            "Max Fan Speed: {:?}",
-                            command::get_max_fan_speed_mode(device)?
-                        )
+                    match command::get_max_fan_speed_mode(device) {
+                        Ok(mode) => println!("Max Fan Speed: {:?}", mode),
+                        Err(e) if librazer::error::is_not_supported(&e) => {}
+                        Err(e) => return Err(e),
                     }
                 }
                 /* Test command code
@@ -610,9 +607,9 @@ impl Cli for feature::Perf {
 
 fn enumerate(backend: &Backend, as_json: bool) -> Result<()> {
     let (pid_list, model_number_prefix) = backend.enumerate()?;
-    let catalogued = librazer::descriptor::SUPPORTED
-        .iter()
-        .any(|supported| model_number_prefix == supported.model_number_prefix);
+    let catalogued =
+        librazer::matching::find_descriptor(&model_number_prefix, librazer::descriptor::SUPPORTED)
+            .is_some();
 
     if as_json {
         // This is the exact information the "unsupported model" issue template asks for,
@@ -1092,8 +1089,8 @@ fn taskkill() -> Result<()> {
 
     println!("GPU-using PIDs found: {:?}", pids);
 
-    let mut sys = System::new_all();
-    sys.refresh_processes();
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessRefreshKind::new());
 
     for pid in pids {
         if let Some(process) = sys.process(sysinfo::Pid::from(pid as usize)) {

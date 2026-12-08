@@ -282,25 +282,67 @@ mod imp {
                     &mut count,
                     None,
                 );
-                if rc != PDH_MORE_DATA {
-                    return if rc == 0 {
-                        Ok(Vec::new())
-                    } else {
-                        Err(format!("PdhGetFormattedCounterArray 0x{rc:08X}"))
-                    };
+                // Retry once if new GPU processes appeared between sizing and fill.
+                let mut buf: Vec<u64>;
+                let mut items: *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+                let mut rc = rc;
+                let mut attempt = 0u8;
+                loop {
+                    if rc != PDH_MORE_DATA {
+                        return if rc == 0 {
+                            Ok(Vec::new())
+                        } else {
+                            Err(format!("PdhGetFormattedCounterArray 0x{rc:08X}"))
+                        };
+                    }
+                    if bytes == 0 {
+                        rc = PdhGetFormattedCounterArrayW(
+                            counter,
+                            PDH_FMT_LARGE,
+                            &mut bytes,
+                            &mut count,
+                            None,
+                        );
+                        if rc != PDH_MORE_DATA || bytes == 0 {
+                            return Err(format!("PdhGetFormattedCounterArray 0x{rc:08X}"));
+                        }
+                    }
+                    // u64-aligned backing store; the items come first, their names after.
+                    buf = vec![0u64; (bytes as usize).div_ceil(8)];
+                    items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+                    rc = PdhGetFormattedCounterArrayW(
+                        counter,
+                        PDH_FMT_LARGE,
+                        &mut bytes,
+                        &mut count,
+                        Some(items),
+                    );
+                    if rc == 0 {
+                        break;
+                    }
+                    attempt += 1;
+                    if rc != PDH_MORE_DATA || attempt >= 2 {
+                        return Err(format!("PdhGetFormattedCounterArray 0x{rc:08X}"));
+                    }
+                    // Re-size explicitly before retrying so we never rely on a failed
+                    // fill updating `bytes` in place.
+                    bytes = 0;
+                    count = 0;
+                    rc = PdhGetFormattedCounterArrayW(
+                        counter,
+                        PDH_FMT_LARGE,
+                        &mut bytes,
+                        &mut count,
+                        None,
+                    );
                 }
-                // u64-aligned backing store; the items come first, their names after.
-                let mut buf = vec![0u64; (bytes as usize).div_ceil(8)];
-                let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-                let rc = PdhGetFormattedCounterArrayW(
-                    counter,
-                    PDH_FMT_LARGE,
-                    &mut bytes,
-                    &mut count,
-                    Some(items),
-                );
-                if rc != 0 {
-                    return Err(format!("PdhGetFormattedCounterArray 0x{rc:08X}"));
+                let Some(needed) = (count as usize)
+                    .checked_mul(std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>())
+                else {
+                    return Err("PdhGetFormattedCounterArray count overflow".into());
+                };
+                if (bytes as usize) < needed || buf.len() * 8 < needed {
+                    return Err("PdhGetFormattedCounterArray returned short buffer".into());
                 }
                 let mut out = Vec::new();
                 for i in 0..count as usize {
@@ -352,6 +394,18 @@ mod imp {
         }))
     }
 
+    /// Executable names currently holding dedicated memory on the NVIDIA dGPU,
+    /// read from Windows PDH counters without waking the GPU or spawning nvidia-smi.
+    pub fn holder_names() -> Vec<String> {
+        let (_, Some(luid)) = adapters() else {
+            return Vec::new();
+        };
+        match holders(luid) {
+            Ok(list) => list.into_iter().map(|h| h.exe).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// `all`: list holders even in dGPU-only mode (for `--gpu-report`; the dialog skips them
     /// there because every on-screen app holds the GPU).
     pub fn report(all: bool) -> Report {
@@ -377,7 +431,7 @@ mod imp {
 }
 
 #[cfg(target_os = "windows")]
-pub use imp::report;
+pub use imp::{holder_names, report};
 
 #[cfg(not(target_os = "windows"))]
 pub fn report(_all: bool) -> Report {

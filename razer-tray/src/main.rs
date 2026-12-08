@@ -26,7 +26,7 @@ use tray_icon::{
 
 use single_instance::SingleInstance;
 
-use sysinfo::{ProcessExt, SystemExt};
+use sysinfo::{ProcessExt, ProcessRefreshKind, SystemExt};
 
 #[cfg(target_os = "windows")]
 use std::sync::atomic::Ordering;
@@ -236,10 +236,20 @@ fn main() -> Result<()> {
         config = config_file.load();
     }
 
+    let event_loop = EventLoopBuilder::new().build();
+
     // Start the display-state monitor (event-driven; gates always-on backlight, signals
-    // wakes, and owns the perf-cycle hotkey, which is why it waits for the config).
+    // wakes/session lock/power status, and owns the perf-cycle hotkey, which is why it
+    // waits for the config). Give it a wakeup handle for the tao loop so hotkeys and
+    // power events act immediately instead of waiting for the 1 s tick.
     #[cfg(target_os = "windows")]
     {
+        let wake_proxy = std::sync::Mutex::new(event_loop.create_proxy());
+        platform::set_main_loop_wake(move || {
+            if let Ok(p) = wake_proxy.lock() {
+                let _ = p.send_event(());
+            }
+        });
         platform::set_hotkey_spec(config.cycle_perf_hotkey.clone());
         platform::spawn_display_state_monitor();
     }
@@ -310,7 +320,6 @@ fn main() -> Result<()> {
 
     let menu_channel = MenuEvent::receiver();
     let tray_channel = TrayIconEvent::receiver();
-    let event_loop = EventLoopBuilder::new().build();
 
     // "Rules window...": the window runs on its own thread, sends new rule lists here and
     // reads the tray's rules back from `rules_shared` (see rules_window.rs).
@@ -359,6 +368,10 @@ fn main() -> Result<()> {
     let mut wake_checks: Vec<(std::time::Instant, String, platform::WakeSource)> = Vec::new();
     // Read-backs after an app rule starts or ends (see rule_checks.rs).
     let mut rule_checks = rule_checks::RuleChecks::default();
+    let mut next_tick = std::time::Instant::now();
+    let mut rules_dirty = true;
+    let mut last_published_running: Option<usize> = None;
+    let mut last_published_idle: Option<librazer::state::PerfMode> = None;
 
     event_loop.run(move |event, _, control_flow| {
         // Quit: a cap left on here would outlive the tray until its next start.
@@ -366,62 +379,102 @@ fn main() -> Result<()> {
             state.release_cpu_cap();
             return;
         }
-        let now = std::time::Instant::now();
-        *control_flow = ControlFlow::WaitUntil(now + std::time::Duration::from_millis(1000));
-
-        // Retry a failed exchange without blocking the loop. After a few failures the
-        // handle itself may be stale (the device re-enumerated across a resume), so reopen.
-        if state.needs_sync && now >= next_sync_at {
-            // Not for a mode the EC acknowledged and ignored: that handle works.
-            if sync_failures >= 3 && !state.perf_retry.pending {
-                match device::Device::detect() {
-                    Ok(d) => {
-                        // A re-enumerated device may have reset: re-apply intent, not just
-                        // probe, and replay its init sequence first.
-                        log::info!("reopened the device");
-                        device = d;
-                        for element in device.info().init_cmds {
-                            let _ = command::send_command(&device, *element, &[0, 0, 0, 0]);
-                        }
-                        state.sync_apply = true;
-                    }
-                    Err(e) => log::warn!("device reopen failed: {e:?}"),
-                }
-            }
-            match state.sync(&mut tray_icon, &device) {
-                Ok(()) => {
-                    log::info!("resync succeeded after {sync_failures} failure(s)");
-                    sync_failures = 0;
-                }
-                Err(e) => {
-                    log::warn!("resync failed: {e:?}");
-                    next_sync_at = now + resync_backoff(sync_failures);
-                    sync_failures += 1;
-                }
-            }
+        if !matches!(event, tao::event::Event::MainEventsCleared) {
+            return;
         }
+        let now = std::time::Instant::now();
+        let tick_due = now >= next_tick;
+        if tick_due {
+            next_tick = now + std::time::Duration::from_secs(1);
+        }
+        *control_flow = ControlFlow::WaitUntil(next_tick);
+
+        if platform::take_suspended() {
+            wake_checks.clear();
+        }
+        let power_event = platform::take_power_status_changed();
+        if power_event {
+            state.request_charger_read(now + POWER_SETTLE);
+        }
+        // Schedule wake checks immediately upon taking the wake flag (before any fallible
+        // click/menu HID exchange can return early and drop the consumed wake).
+        let wake_source = platform::take_wake();
+        if let Some(source) = wake_source {
+            let dominated = source == platform::WakeSource::DisplayOn
+                && wake_checks
+                    .iter()
+                    .any(|(_, _, s)| *s == platform::WakeSource::Resume);
+            if dominated {
+                log::info!("wake detected ({source}); keeping pending Resume checks");
+            } else {
+                log::info!("wake detected ({source}); reconciling at +3 s and +15 s");
+                if source == platform::WakeSource::Resume {
+                    wake_checks.clear();
+                } else {
+                    wake_checks.retain(|(_, _, s)| *s != source);
+                }
+                wake_checks.push((
+                    now + std::time::Duration::from_secs(3),
+                    format!("wake ({source})"),
+                    source,
+                ));
+                wake_checks.push((
+                    now + std::time::Duration::from_secs(15),
+                    format!("wake +15s ({source})"),
+                    source,
+                ));
+            }
+            // An external display may have come or gone with the wake, and Synapse may
+            // have been started or closed.
+            state.refresh_rates = platform::refresh_rates();
+            state.warning = platform::detect_synapse();
+            last_synapse_check = now;
+            state.rebuild_menu(Some(&tray_icon));
+        }
+        let mut did_user_action = false;
 
         if let Err(e) = (|| -> Result<()> {
             // Drain, for the same reason as the tray channel below: one event per ~1s tick
             // makes a queued selection wait behind everything ahead of it. Menu events are
             // distinct user choices, so each is handled rather than coalesced.
             while let Ok(event) = menu_channel.try_recv() {
+                did_user_action = true;
                 log::info!("Menu Event {:?}", event.id);
                 // A hand edit first, so a toggle below lands on top of it.
-                state.reload_config_if_changed(&tray_icon);
+                if state.reload_config_if_changed(&tray_icon) {
+                    rules_dirty = true;
+                    last_app_scan_timestamp = now - std::time::Duration::from_secs(10);
+                }
                 if event.id == MenuId("dgpu_terminate_proc".to_string()) {
                     log::info!("match event id");
-                    platform::gpu_taskkill()?;
+                    std::thread::spawn(|| {
+                        if let Err(e) = platform::gpu_taskkill() {
+                            log::warn!("dGPU taskkill failed: {e:?}");
+                        }
+                    });
                 } else if rules::is_toggle_id(event.id.as_ref()) {
                     state.toggle_rule(event.id.as_ref(), &tray_icon);
+                    rules_dirty = true;
                     // Start or end the rule now, not at the next 5 s scan.
                     last_app_scan_timestamp = now - std::time::Duration::from_secs(10);
                 } else if event.id == MenuId(rules::EDIT_ID.to_string()) {
                     state.open_rules_editor();
                 } else if event.id == MenuId(rules_window::OPEN_ID.to_string()) {
+                    if let Ok(mut shared) = rules_shared.lock() {
+                        shared.publish(
+                            &state.app_profiles,
+                            state.action.map(|a| a.rule),
+                            state.saved_profile().perf_mode,
+                            state.fan_rpm_range.1,
+                        );
+                        rules_dirty = false;
+                        last_published_running = state.action.map(|a| a.rule);
+                        last_published_idle = Some(state.saved_profile().perf_mode);
+                    }
                     rules_window::open(rules_link.clone());
                 } else if event.id == MenuId("reset_config".to_string()) {
                     state.reset_config(Some(&tray_icon));
+                    rules_dirty = true;
                     // The profiles are unset now: take the next reading through the resync
                     // probe, which adopts it and writes nothing.
                     if !state.needs_sync {
@@ -551,17 +604,60 @@ fn main() -> Result<()> {
                     _ => {}
                 }
             }
+            if clicked {
+                did_user_action = true;
+            }
 
-            // While a resync is pending, the resync at the top of the loop is the only thing
-            // that talks to the device. With a stale handle every exchange costs ~2 s of
-            // retries, and polling through that froze the menu and Quit for a minute a tick.
-            let io_ok = !state.needs_sync;
+            // A rule list from the rules window, made from the rules the tray has now: save
+            // it and scan at once. One made from an older list (a tray toggle or a hand edit
+            // landed since) is dropped; the window shows the newer list within a second.
+            // Publish any pending tray/disk rule change BEFORE comparing `based_on` against
+            // `shared.generation`, so a queued dialog edit can never overwrite a newer edit.
+            while let Ok(change) = rules_rx.try_recv() {
+                did_user_action = true;
+                if state.reload_config_if_changed(&tray_icon) {
+                    rules_dirty = true;
+                    last_app_scan_timestamp = now - std::time::Duration::from_secs(10);
+                }
+                let Ok(mut shared) = rules_shared.lock() else {
+                    break;
+                };
+                if rules_dirty {
+                    shared.publish(
+                        &state.app_profiles,
+                        state.action.map(|a| a.rule),
+                        state.saved_profile().perf_mode,
+                        state.fan_rpm_range.1,
+                    );
+                    rules_dirty = false;
+                    last_published_running = state.action.map(|a| a.rule);
+                    last_published_idle = Some(state.saved_profile().perf_mode);
+                }
+                if change.based_on == shared.generation {
+                    state.replace_rules(change.rules, &tray_icon);
+                    shared.publish(
+                        &state.app_profiles,
+                        state.action.map(|a| a.rule),
+                        state.saved_profile().perf_mode,
+                        state.fan_rpm_range.1,
+                    );
+                    rules_dirty = false;
+                    last_published_running = state.action.map(|a| a.rule);
+                    last_published_idle = Some(state.saved_profile().perf_mode);
+                    last_app_scan_timestamp = now - std::time::Duration::from_secs(10);
+                } else {
+                    log::info!("rules window: a change made from an older rule list; dropped");
+                }
+            }
 
+            // While a resync is pending, the resync below is the only thing that talks to
+            // the device. With a stale handle every exchange costs ~2 s of retries, and
+            // polling through that froze the menu and Quit for a minute a tick.
             if clicked {
                 let new_device_state = state.get_next_perf_mode();
                 log::info!("left-click: cycling perf mode to {:?}", new_device_state);
                 state.update(&mut tray_icon, new_device_state, Pick::Cycle, &device)?;
-            } else if io_ok
+            } else if !state.needs_sync
                 && hovered
                 && now > last_hover_refresh + std::time::Duration::from_millis(500)
             {
@@ -573,6 +669,43 @@ fn main() -> Result<()> {
                 state.refresh_fan(&device);
                 state.refresh_ui(&tray_icon);
             }
+
+            if !tick_due && !power_event && wake_source.is_none() && !did_user_action {
+                return Ok(());
+            }
+
+            // Retry a failed exchange without blocking the loop. After a few failures the
+            // handle itself may be stale (the device re-enumerated across a resume), so reopen.
+            if state.needs_sync && now >= next_sync_at {
+                // Not for a mode the EC acknowledged and ignored: that handle works.
+                if sync_failures >= 3 && !state.perf_retry.pending {
+                    match device::Device::detect() {
+                        Ok(d) => {
+                            // A re-enumerated device may have reset: re-apply intent, not just
+                            // probe, and replay its init sequence first.
+                            log::info!("reopened the device");
+                            device = d;
+                            for element in device.info().init_cmds {
+                                let _ = command::send_command(&device, *element, &[0, 0, 0, 0]);
+                            }
+                            state.sync_apply = true;
+                        }
+                        Err(e) => log::warn!("device reopen failed: {e:?}"),
+                    }
+                }
+                match state.sync(&mut tray_icon, &device) {
+                    Ok(()) => {
+                        log::info!("resync succeeded after {sync_failures} failure(s)");
+                        sync_failures = 0;
+                    }
+                    Err(e) => {
+                        log::warn!("resync failed: {e:?}");
+                        next_sync_at = now + resync_backoff(sync_failures);
+                        sync_failures += 1;
+                    }
+                }
+            }
+            let io_ok = !state.needs_sync;
 
             // Power source. An Action session moves its picks to the new source's profile;
             // an app scan is forced so a rule restricted to the other source retires now
@@ -645,8 +778,13 @@ fn main() -> Result<()> {
             if now > last_config_check + std::time::Duration::from_secs(5) {
                 last_config_check = now;
                 if state.reload_config_if_changed(&tray_icon) {
-                    state.refresh_rates = platform::refresh_rates();
-                    state.rebuild_menu(Some(&tray_icon));
+                    let rates = platform::refresh_rates();
+                    if rates != state.refresh_rates {
+                        state.refresh_rates = rates;
+                        state.rebuild_menu(Some(&tray_icon));
+                    }
+                    last_app_scan_timestamp = now - std::time::Duration::from_secs(10);
+                    rules_dirty = true;
                 }
             }
 
@@ -655,35 +793,12 @@ fn main() -> Result<()> {
             // acts only on *transitions*: a rule's session starts when its process appears
             // and ends when the last match exits. Picks made in between hold for the
             // session (see ActionSession).
-            // A rule list from the rules window, made from the rules the tray has now: save
-            // it and scan at once. One made from an older list (a hand edit landed since) is
-            // dropped; the window shows the newer list within a second.
-            // The generation moves as each change is taken, so a second change made from the
-            // same list is dropped too.
-            while let Ok(change) = rules_rx.try_recv() {
-                let Ok(mut shared) = rules_shared.lock() else {
-                    break;
-                };
-                if change.based_on == shared.generation {
-                    state.replace_rules(change.rules, &tray_icon);
-                    shared.publish(
-                        &state.app_profiles,
-                        state.action.map(|a| a.rule),
-                        state.saved_profile().perf_mode,
-                        state.fan_rpm_range.1,
-                    );
-                    last_app_scan_timestamp = now - std::time::Duration::from_secs(10);
-                } else {
-                    log::info!("rules window: a change made from an older rule list; dropped");
-                }
-            }
-
             let app_scan_due = now > last_app_scan_timestamp + std::time::Duration::from_secs(5);
             if app_scan_due {
                 last_app_scan_timestamp = now;
             }
             if !state.app_profiles.is_empty() && app_scan_due {
-                app_scan_sys.refresh_processes();
+                app_scan_sys.refresh_processes_specifics(ProcessRefreshKind::new());
                 let running: Vec<String> = app_scan_sys
                     .processes()
                     .values()
@@ -747,21 +862,46 @@ fn main() -> Result<()> {
                 state.sync_cpu_cap();
             }
 
-            if let Ok(mut shared) = rules_shared.lock() {
-                shared.publish(
-                    &state.app_profiles,
-                    state.action.map(|a| a.rule),
-                    state.saved_profile().perf_mode,
-                    state.fan_rpm_range.1,
-                );
+            let cur_running = state.action.map(|a| a.rule);
+            let cur_idle = state.saved_profile().perf_mode;
+            if rules_dirty
+                || cur_running != last_published_running
+                || Some(cur_idle) != last_published_idle
+            {
+                if let Ok(mut shared) = rules_shared.lock() {
+                    shared.publish(
+                        &state.app_profiles,
+                        cur_running,
+                        cur_idle,
+                        state.fan_rpm_range.1,
+                    );
+                    rules_dirty = false;
+                    last_published_running = cur_running;
+                    last_published_idle = Some(cur_idle);
+                }
             }
 
-            // The guards (see librazer::guard): read the charger every 30 s while plugged in,
-            // and the EC temperatures every 5 s while the fan guard watches a manual fan; a
-            // change in either moves the target below.
+            // Sample input once per tick for the charger idle gate, fade check, and Mirror.
+            let input_tick = platform::last_input_tick();
+            let new_input = match (input_tick, last_polled_input_tick) {
+                (Some(cur), Some(prev)) => cur != prev,
+                _ => true,
+            };
+
+            // The guards (see librazer::guard): read the charger every 30 s while plugged in
+            // and active (paused while idle with a confirmed reading so the keyboard backlight
+            // can dim naturally), and the EC temperatures every 5 s while the fan guard watches
+            // a manual fan; a change in either moves the target below.
             if io_ok {
                 if state.charger_read_due(now) {
-                    state.read_charger(&device, Some(&tray_icon));
+                    let charger_active = new_input
+                        || state.device_state.lights_mode.always_on == LightsAlwaysOn::Enable
+                        || !state.charger_can_pause_idle();
+                    if charger_active {
+                        state.read_charger(&device, Some(&tray_icon));
+                    } else {
+                        state.pause_idle_charger_poll();
+                    }
                 }
                 if state.fan_guard_read_due(now) {
                     state.read_fan_guard_temps(&device);
@@ -789,31 +929,8 @@ fn main() -> Result<()> {
                 }
             }
 
-            // Wake handling, rebuilt around what Modern Standby actually delivers. The Blade
-            // sleeps in S0 Low Power Idle: 69 standby cycles in 17 days against 5 real
-            // resumes, and the resume message arrived for only some of those. A wake is
-            // therefore a resume message OR the display coming back after a long off, and
-            // it schedules READS; a write happens only when a read shows drift.
-            if let Some(source) = platform::take_wake() {
-                log::info!("wake detected ({source}); reconciling at +3 s and +15 s");
-                wake_checks.retain(|(_, _, s)| *s != source);
-                wake_checks.push((
-                    now + std::time::Duration::from_secs(3),
-                    format!("wake ({source})"),
-                    source,
-                ));
-                wake_checks.push((
-                    now + std::time::Duration::from_secs(15),
-                    format!("wake +15s ({source})"),
-                    source,
-                ));
-                // An external display may have come or gone with the wake, and Synapse may
-                // have been started or closed.
-                state.refresh_rates = platform::refresh_rates();
-                state.warning = platform::detect_synapse();
-                last_synapse_check = now;
-                state.rebuild_menu(Some(&tray_icon));
-            }
+            // Wake reconciles queued at the top of the loop (resume or display-on after a
+            // long off): reads only, writing only on drift.
             if io_ok {
                 if let Some(pos) = wake_checks.iter().position(|(at, _, _)| now >= *at) {
                     let (_, reason, source) = wake_checks.remove(pos);
@@ -847,8 +964,7 @@ fn main() -> Result<()> {
             // keyboard lit" off, the keyboard wakes back up on its stored effect, not the
             // frame (seen 2026-09-23). The first input after a pause longer than the fade
             // repaints it. Harmless when the frame survived: the same colors are re-sent.
-            let tick_now = platform::last_input_tick();
-            if let (Some(cur), Some(prev)) = (tick_now, last_seen_input_tick) {
+            if let (Some(cur), Some(prev)) = (input_tick, last_seen_input_tick) {
                 if cur != prev
                     && cur.wrapping_sub(prev) >= KEYBOARD_FADE_MS
                     && io_ok
@@ -857,20 +973,20 @@ fn main() -> Result<()> {
                     state.paint_keyboard(&device, true);
                 }
             }
-            last_seen_input_tick = tick_now;
+            last_seen_input_tick = input_tick;
 
             // Keyboard always-on (opt-in) keep-alive. The keyboard's EC fades the
             // backlight after ~4s of no input. The ONLY way to keep it lit without Razer
             // "driver mode" (which disables the Fn media keys) is to touch the device
             // faster than that fade. Any HID access re-brightens, so we issue a
             // lightweight brightness *read* (writes nothing -> never fights the Fn
-            // brightness keys) every few seconds while always-on is enabled and the
-            // display is on. It naturally stops while the display sleeps and while the
-            // system is suspended (the loop is frozen), so the backlight goes dark then.
+            // brightness keys) every few seconds while always-on is enabled, the
+            // display is on, and the desktop session is unlocked.
             #[cfg(target_os = "windows")]
             if io_ok
                 && state.device_state.lights_mode.always_on == LightsAlwaysOn::Enable
                 && platform::DISPLAY_ON.load(Ordering::Relaxed)
+                && !platform::SESSION_LOCKED.load(Ordering::Relaxed)
                 && now > last_keepalive_timestamp + std::time::Duration::from_secs(3)
             {
                 last_keepalive_timestamp = now;
@@ -891,11 +1007,6 @@ fn main() -> Result<()> {
             // the machine, polling stops and the keyboard dims/off normally; we never
             // re-poke an idle keyboard. (None from last_input_tick -> always refresh,
             // the non-Windows fallback.)
-            let input_tick = platform::last_input_tick();
-            let new_input = match (input_tick, last_polled_input_tick) {
-                (Some(cur), Some(prev)) => cur != prev,
-                _ => true,
-            };
             if io_ok
                 && new_input
                 && now > last_device_state_check_timestamp + std::time::Duration::from_secs(2)
@@ -923,7 +1034,10 @@ fn main() -> Result<()> {
                         // writes over it nor gets discarded by it.
                         // While the config isn't applied, `observe` already made the intent
                         // follow the device, brightness included, and no profile takes it.
-                        state.reload_config_if_changed(&tray_icon);
+                        if state.reload_config_if_changed(&tray_icon) {
+                            rules_dirty = true;
+                            last_app_scan_timestamp = now - std::time::Duration::from_secs(10);
+                        }
                         let observed_brightness = state.observed.lights_mode.keyboard_brightness;
                         if applying
                             && state.mode().writes_config()
@@ -967,16 +1081,27 @@ fn main() -> Result<()> {
                             )
                         {
                             log::info!("enforce: device drifted; re-asserting intended state");
-                            if let Err(e) = state.device_state.enforce_to(&device) {
-                                log::warn!("enforce: re-assert failed: {:?}", e);
-                            } else {
-                                // Device now matches intent on the enforced fields;
-                                // reflect that in `observed` (preserving the real
-                                // brightness) so the tooltip/icon don't show the
-                                // stale drift until the next read.
-                                let brightness = state.observed.lights_mode.keyboard_brightness;
-                                state.observed = state.device_state;
-                                state.observed.lights_mode.keyboard_brightness = brightness;
+                            let enforce_res = state.device_state.enforce_to(&device);
+                            state.track_unsupported(&device, Some(&tray_icon));
+                            match enforce_res {
+                                Err(e) => {
+                                    log::warn!("enforce: re-assert failed: {:?}", e);
+                                    if librazer::error::is_retryable(&e) {
+                                        state.needs_sync = true;
+                                        state.sync_apply = true;
+                                        next_sync_at = now + resync_backoff(0);
+                                        sync_failures = sync_failures.max(1);
+                                    }
+                                }
+                                Ok(()) => {
+                                    // Device now matches intent on the enforced fields;
+                                    // reflect that in `observed` (preserving the real
+                                    // brightness) so the tooltip/icon don't show the
+                                    // stale drift until the next read.
+                                    let brightness = state.observed.lights_mode.keyboard_brightness;
+                                    state.observed = state.device_state;
+                                    state.observed.lights_mode.keyboard_brightness = brightness;
+                                }
                             }
                         }
                     }
@@ -1004,6 +1129,10 @@ fn main() -> Result<()> {
                     state.refresh_fan(&device);
                 }
                 state.refresh_ui(&tray_icon);
+            }
+
+            if state.menu_dirty {
+                state.rebuild_menu(Some(&tray_icon));
             }
 
             // Always-on backlight is the Normal-mode keep-alive above (a periodic read

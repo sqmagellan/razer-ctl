@@ -15,7 +15,8 @@
     "hw-1020": "maintainer's Blade 16 (2023), hardware run 2026-10-20 hw-test: in Custom right after Max Fan on/off, a 3000 set point read back but the fans climbed past it to 3800 in 60 s",
     "hw-1020c": "maintainer's Blade 16 (2023), hardware run 2026-10-20 curve runs A-I: in Custom/Manual the fans run at max(set point, 3800): 4500 held, 3000 plateaued at 3800 with any boost pair, with or without a Max Fan toggle or a stale register; a 90 s CPU load raised neither Custom/Manual nor Balanced/Manual",
     "hw-1019": "maintainer's Blade 16 (2023), hardware run 2026-10-19: perf transitions and Max Fan at four boost pairs. Once that day, writes from Balanced were acknowledged and ignored; not reproduced 2026-10-20 after 7.2 h of Modern Standby (9 of 9 writes read back)",
-    "hw-1022": "maintainer's Blade 16 (2023), hardware run 2026-10-22: EC temperatures 0x0d85 read with the tray running (reply [2, cpu, gpu]; GPU within 1-2 C of nvidia-smi; CPU side 60-67 at idle)"
+    "hw-1022": "maintainer's Blade 16 (2023), hardware run 2026-10-22: EC temperatures 0x0d85 read with the tray running (reply [2, cpu, gpu]; GPU within 1-2 C of nvidia-smi; CPU side 60-67 at idle)",
+    "hw-1120": "maintainer's Blade 16 (2023), hardware run 2026-11-20: SKU hardware config 0x0d8f ([3], Mini-LED bit 0x02) and Mini-LED panel mode 0x0d8e ([0] UHD+ 120 Hz; write-tested to [1] FHD+ and back to [0])"
   },
   "state": {
     "perf_mode": [
@@ -215,6 +216,22 @@
         2,
         62,
         48
+      ]
+    },
+    {
+      "command": "0x0d8f",
+      "support": "works",
+      "evidence": "measured hw-1120: SKU hardware config reply [3] (bit 0x02 = Mini-LED dual-mode panel); status 0x02 with remaining_packets wire [0x00, 0x01]",
+      "reply": [
+        3
+      ]
+    },
+    {
+      "command": "0x0d8e",
+      "support": "works",
+      "evidence": "measured hw-1120: Mini-LED panel mode reply [0] (UHD+ 120 Hz); status 0x02 with remaining_packets wire [0x00, 0x01]",
+      "reply": [
+        0
       ]
     }
   ]

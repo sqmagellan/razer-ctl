@@ -4,7 +4,7 @@ Release history for this fork: the README has current behavior, this file how it
 Hardware claims were checked on a Razer Blade 16 (2023), `RZ09-0483`, PID `0x029F`, Windows 11,
 unless a user report is cited.
 
-## Unreleased
+## 0.9.9: Mini-LED panel mode, charger and fan guards, and efficiency fixes (2026-12-07)
 
 Tested on `0x029F` (2026-11-19 and 20): panel mode writes and reads back both ways. Two Apple USB-C
 chargers (140 W and 96 W) both read as 65 W, and the hold and its notice work. A 5300 RPM write
@@ -23,24 +23,58 @@ hardware yet.
   the menu marks held modes "(Balanced on USB-C)".
 - **Fan guard.** With a manual fan speed set, the fans go to full when the CPU sensor reaches 72 °C
   or the dGPU 87 °C. They return to the set point once that sensor stays under 58 or 67 °C for 30 s.
-  `fan_guard = false` turns it off. Both guards are ideas from
+  `fan_guard = false` turns it off. Driver and EC GPU temperature sources are tracked separately so
+  differing timestamps never stall release. Both guards are ideas from
   [nezinomas/blade-lite](https://github.com/nezinomas/blade-lite) (MIT).
 
+**Reliability**
+- **Lower idle CPU and HID traffic.** The tray event loop runs periodic work only on
+  `MainEventsCleared` at a 1 s cadence instead of every raw window event, wakes immediately on
+  hotkeys and power changes, pauses 30 s USB-C charger polling while idle with a confirmed reading
+  (so the keyboard backlight can dim naturally), and pauses the "Keep keyboard lit" keep-alive while
+  the Windows session is locked. Hotkey and power-status events wake the loop directly, and
+  `PBT_APMPOWERSTATUSCHANGE` re-reads the charger immediately on barrel/USB-C swaps.
+- **Fewer HID writes on profile apply.** Non-Custom Auto applies write a single `0x0d02` packet,
+  and Custom applies skip three redundant `get_perf_mode` reads after `0x0d82` confirms the mode.
+  `Device::new` drains the `0x0084` reply after writing, and `Device::detect` preserves transport
+  errors if fallback detection exhausts all candidate PIDs.
+- **Process and tray UI overhead.** App-rule scans, Synapse checks, and GPU taskkill refresh only
+  process names (`ProcessRefreshKind::new()`), the rules dialog lists visible top-level windows via
+  `EnumWindows` and reuses PDH GPU holder names, tray icon/tooltip updates skip identical writes,
+  "Close apps using the GPU" runs off the UI thread, and "Rules window..." restores a minimized
+  window.
+- **dGPU sleep and wake handling.** The telemetry thread requires two awake D0 polls before querying
+  `nvidia-smi` (stopping sleep-transition flapping), avoids double temperature writes, and gates
+  only tooltip power polling on display state. Suspend clears stale wake checks, `Resume` checks
+  take priority over `DisplayOn` checks, and retryable `enforce_to` failures trigger the resync
+  backoff loop.
+- **Win32 FFI hardening.** Added `catch_unwind` boundaries around Win32 window, dialog, and
+  `EnumWindows` callbacks, checked `POWERBROADCAST_SETTING` null/`DataLength` and `NmHdr` null
+  pointers before dereference, switched the hidden power monitor window from `HWND_MESSAGE` to an
+  unshown top-level window so `PBT_APMPOWERSTATUSCHANGE` broadcasts arrive, retried
+  `PdhGetFormattedCounterArrayW` on `PDH_MORE_DATA` with explicit re-sizing and header bounds
+  checks, and destroyed the hidden window when no notifications register.
+
 **Fixes**
-- **`serde_json` 1.0.150 to 1.0.157** (lockfile only) for RUSTSEC-2026-0649 (a `RawValue` read from
-  a map skips JSON validation) and RUSTSEC-2026-0650 (a deeply nested `Value` can overflow the stack).
-  razer-ctl parses only its own local files with it and never uses `RawValue`; the weekly audit
-  flagged it.
-- **`url` 2.5.8 to 2.5.9** (lockfile only) for RUSTSEC-2026-0592, a stack overflow in `Url::origin()`
-  on nested `blob:` URLs. The tray never parses such URLs; the weekly audit flagged it.
 - **Manual fan read from fan 2.** On `0x029F` the EC runs fan 1 faster than a low set point, and
   once (raw writes) put its own number in fan 1's set point. The set point now comes from fan 2,
   and fan 1 counts as drift only when it is below it.
+- **CLI and tray fixes.** `razer-cli enumerate` uses the shared PID/model matcher, `razer-cli perf
+  info` prints Max Fan for all Custom boost pairs, `razer-cli probe` reads `0x0d8e` and `0x0d8f`,
+  the active Battery Care limit item is disabled like other checked presets, hot-reloaded configs
+  re-sync Windows power mode and trigger an immediate app scan without double menu rebuilds, USB-C
+  notices no longer repeat when changing Custom boost levels, and `PowerSettings::write` logs
+  overlay restore warnings instead of returning an error.
+- **CI and dependencies.** Windows CI now runs `cargo clippy --locked --workspace --all-targets
+  --target x86_64-pc-windows-msvc -- -D warnings`, and release builds run `razer-cli --features
+  sim` tests. Lockfile updates: `serde_json` 1.0.150 to 1.0.157 (RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650) and `url` 2.5.8 to 2.5.9 (RUSTSEC-2026-0592).
 
-- Versions: `librazer` adds `guard`, `panel` and `command::get_fan_setpoint`; `ConfigState`
-  gains `weak_charger_guard`, `fan_guard`, `fan_guard_cpu_c` and `fan_guard_gpu_c`; breaking:
-  `Zone2DriftGuard` is now `ZoneDriftGuard`, `fan_setpoint_zones_differ` is now
-  `fan_zone1_below`.
+- Versions: `razer-tray` 0.9.9, `librazer` 0.13.0 (adds `guard`, `panel`, `command::get_fan_setpoint`,
+  `command::send_cpu_boost`, `command::send_gpu_boost`; `ConfigState` gains `weak_charger_guard`,
+  `fan_guard`, `fan_guard_cpu_c` and `fan_guard_gpu_c`; breaking: `Zone2DriftGuard` is now
+  `ZoneDriftGuard`, `fan_setpoint_zones_differ` is now `fan_zone1_below`, `GuardReading` gains
+  `gpu_ec`), `razer-cli` 0.9.3.
 
 ## 0.9.8: game rules menu and window, CPU speed cap, app rules that end cleanly (2026-11-15)
 Built and tested on `0x029F` (2026-11-11 to 2026-11-15). The CPU cap ran in a test tray from

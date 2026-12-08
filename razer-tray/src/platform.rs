@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 use std::process::Command as procCommand;
-use sysinfo::{ProcessExt, Signal, System, SystemExt};
+use sysinfo::{ProcessExt, ProcessRefreshKind, Signal, System, SystemExt};
 
 #[cfg(target_os = "windows")]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,6 +15,59 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// flag. Starts true (fail-open: keyboard stays lit if we never hear otherwise).
 #[cfg(target_os = "windows")]
 pub static DISPLAY_ON: AtomicBool = AtomicBool::new(true);
+
+/// Tracks whether the current Windows desktop session is locked. Updated via
+/// `WM_WTSSESSION_CHANGE`; pauses the always-on keyboard keep-alive while locked.
+#[cfg(target_os = "windows")]
+pub static SESSION_LOCKED: AtomicBool = AtomicBool::new(false);
+
+/// Set on `PBT_APMSUSPEND` and cleared on resume or display-on; lets the event
+/// loop discard stale wake checks queued before a suspend.
+#[cfg(target_os = "windows")]
+static SUSPENDED: AtomicBool = AtomicBool::new(false);
+
+/// Set on `PBT_APMPOWERSTATUSCHANGE` so the event loop re-checks AC/battery and
+/// the charger (`0x078c`) immediately without waiting for the next idle poll.
+#[cfg(target_os = "windows")]
+static POWER_STATUS_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Optional wakeup callback for the main `tao` event loop (registered before
+/// `spawn_display_state_monitor`).
+#[cfg(target_os = "windows")]
+static MAIN_LOOP_WAKE: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "windows")]
+pub fn set_main_loop_wake(wake: impl Fn() + Send + Sync + 'static) {
+    let _ = MAIN_LOOP_WAKE.set(Box::new(wake));
+}
+
+#[cfg(target_os = "windows")]
+fn wake_main_loop() {
+    if let Some(w) = MAIN_LOOP_WAKE.get() {
+        w();
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn take_suspended() -> bool {
+    SUSPENDED.swap(false, Ordering::Relaxed)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn take_suspended() -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
+pub fn take_power_status_changed() -> bool {
+    POWER_STATUS_CHANGED.swap(false, Ordering::Relaxed)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn take_power_status_changed() -> bool {
+    false
+}
 
 #[cfg(target_os = "windows")]
 use windows::Win32::Foundation::HANDLE;
@@ -143,39 +196,97 @@ pub fn set_autostart(enable: bool) -> Result<()> {
     Ok(())
 }
 
-/// The file names of the running processes, for the rules window's app list.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+/// The file names of running desktop apps (visible, unowned, titled top-level windows),
+/// for the rules window's app picker. Falls back to a process scan off Windows.
+#[cfg(target_os = "windows")]
+pub fn running_process_names() -> Vec<String> {
+    use std::collections::BTreeSet;
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindow, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
+        GW_OWNER,
+    };
+
+    unsafe extern "system" fn collect(hwnd: HWND, out: LPARAM) -> BOOL {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if out.0 == 0 {
+                return BOOL(0);
+            }
+            if !IsWindowVisible(hwnd).as_bool()
+                || GetWindow(hwnd, GW_OWNER).0 != 0
+                || GetWindowTextLengthW(hwnd) <= 0
+            {
+                return BOOL(1);
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != 0 {
+                let pids = &mut *(out.0 as *mut BTreeSet<u32>);
+                pids.insert(pid);
+            }
+            BOOL(1)
+        }))
+        .unwrap_or(BOOL(1))
+    }
+
+    let mut pids = BTreeSet::<u32>::new();
+    // SAFETY: `pids` outlives the synchronous EnumWindows call.
+    let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut pids as *mut _ as isize)) };
+    let mut names = Vec::with_capacity(pids.len());
+    for pid in pids {
+        // SAFETY: handle is closed on every path; buffer is sized in and out.
+        unsafe {
+            let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                continue;
+            };
+            let mut buf = vec![0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                h,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok();
+            let _ = CloseHandle(h);
+            if ok && len > 0 {
+                let path = String::from_utf16_lossy(&buf[..len as usize]);
+                if let Some(exe) = path.rsplit('\\').next() {
+                    if !exe.is_empty() {
+                        names.push(exe.to_string());
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+#[cfg(not(target_os = "windows"))]
+#[allow(dead_code)]
 pub fn running_process_names() -> Vec<String> {
     let mut sys = System::new();
-    sys.refresh_processes();
+    sys.refresh_processes_specifics(ProcessRefreshKind::new());
     sys.processes()
         .values()
         .map(|p| p.name().to_string())
         .collect()
 }
 
-/// The programs using the NVIDIA GPU, for the rules window's app list. Asked only while
-/// the GPU is awake (the PnP state, which can't wake it), since `nvidia-smi` would wake
-/// it; asleep, nothing is using it.
+/// The programs using the NVIDIA GPU, for the rules window's app list. Uses the
+/// Windows `GPU Process Memory` PDH counters (via `gpu_sleep`), so it finds D3D/Vulkan
+/// games as well as CUDA apps without waking the dGPU or spawning `nvidia-smi`.
 #[cfg(target_os = "windows")]
 pub fn gpu_process_names() -> Vec<String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
     if !nvidia_gpu().is_some_and(|g| !g.asleep) {
         return Vec::new();
     }
-    let Ok(out) = procCommand::new("nvidia-smi")
-        .args(["--query-compute-apps=name", "--format=csv,noheader"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.trim().rsplit(['\\', '/']).next())
-        .map(str::to_string)
-        .collect()
+    crate::gpu_sleep::holder_names()
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -219,20 +330,26 @@ pub fn notify(text: &str) -> bool {
     };
 
     unsafe extern "system" fn ours(hwnd: HWND, found: LPARAM) -> BOOL {
-        let mut pid = 0u32;
-        // SAFETY: a window handle from EnumWindows and an out-pointer to a local.
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        let mut class = [0u16; 64];
-        // SAFETY: as above; the buffer's length bounds the copy.
-        let n = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
-        // SAFETY: `found` is the address of the caller's `HWND`, alive for the whole enum.
-        if pid == unsafe { GetCurrentProcessId() }
-            && String::from_utf16_lossy(&class[..n.min(class.len())]) == "tray_icon_app"
-        {
-            unsafe { *(found.0 as *mut HWND) = hwnd };
-            return BOOL(0);
-        }
-        BOOL(1)
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if found.0 == 0 {
+                return BOOL(0);
+            }
+            let mut pid = 0u32;
+            // SAFETY: a window handle from EnumWindows and an out-pointer to a local.
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let mut class = [0u16; 64];
+            // SAFETY: as above; the buffer's length bounds the copy.
+            let n = GetClassNameW(hwnd, &mut class) as usize;
+            // SAFETY: `found` is the address of the caller's `HWND`, alive for the whole enum.
+            if pid == GetCurrentProcessId()
+                && String::from_utf16_lossy(&class[..n.min(class.len())]) == "tray_icon_app"
+            {
+                *(found.0 as *mut HWND) = hwnd;
+                return BOOL(0);
+            }
+            BOOL(1)
+        }))
+        .unwrap_or(BOOL(1))
     }
 
     let mut hwnd = HWND(0);
@@ -261,7 +378,7 @@ pub fn notify(text: &str) -> bool {
         ..Default::default()
     };
     copy(&mut nid.szInfo, text);
-    copy(&mut nid.szInfoTitle, "Razer Tray");
+    copy(&mut nid.szInfoTitle, "razer-tray");
     for id in 1..=8 {
         nid.uID = id;
         // SAFETY: a fully initialized NOTIFYICONDATAW with its own size in cbSize.
@@ -294,7 +411,7 @@ pub fn offer_restart(text: &str) {
         MessageBoxW(
             HWND(0),
             &HSTRING::from(text),
-            &HSTRING::from("Razer Tray"),
+            &HSTRING::from("razer-tray"),
             MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND,
         )
     };
@@ -378,8 +495,8 @@ pub fn gpu_taskkill() -> Result<()> {
         return Ok(());
     }
 
-    let mut sys = System::new_all();
-    sys.refresh_processes();
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessRefreshKind::new());
 
     for (pid, name) in pids_to_kill {
         if let Some(process) = sys.process(sysinfo::Pid::from(pid as usize)) {
@@ -424,8 +541,8 @@ pub fn gpu_taskkill() -> Result<()> {
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut system = System::new_all();
-    system.refresh_all();
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessRefreshKind::new());
 
     for line in stdout.lines() {
         let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
@@ -433,13 +550,26 @@ pub fn gpu_taskkill() -> Result<()> {
             continue;
         }
 
+        let name = parts[0];
         let pid: usize = match parts[1].parse() {
             Ok(p) => p,
             Err(_) => continue,
         };
 
+        let unreadable =
+            name.starts_with('[') || name.eq_ignore_ascii_case("Insufficient Permissions");
+        if unreadable || librazer::process_guard::is_protected_process(name) {
+            log::info!("Skipping protected/unreadable process: {} ({})", pid, name);
+            continue;
+        }
+
         if let Some(process) = system.process(sysinfo::Pid::from(pid)) {
-            log::info!("Terminating GPU process: {} (PID: {})", parts[0], pid);
+            let real_name = process.name();
+            if librazer::process_guard::is_protected_process(real_name) {
+                log::info!("Skipping protected process: {} ({})", pid, real_name);
+                continue;
+            }
+            log::info!("Terminating GPU process: {} (PID: {})", real_name, pid);
             process.kill_with(Signal::Term);
         }
     }
@@ -879,14 +1009,18 @@ pub fn spawn_gpu_telemetry_monitor() {
     let mut kmt_failures = 0u32;
     // Age and temperature of the last power sample, for `watts_due`.
     let mut last_watts: Option<(std::time::Instant, u32)> = None;
-    let mut was_asleep = false;
-    // Polls in a row with the GPU awake (or its state unreadable), for `smi_allowed`.
+    // Qualified state for log transitions: only report awake after SMI_AWAKE_POLLS
+    // confirmed D0 polls so brief Optimus wakes don't spam the log every 5-25 s.
+    let mut logged_asleep: Option<bool> = None;
+    // Polls in a row with the GPU confirmed awake (Some(g) && !g.asleep).
+    // An unreadable state (None) must not increment this.
     let mut awake_polls = 0u32;
     std::thread::spawn(move || loop {
         let gpu = nvidia_gpu();
         static FIRST_STATE: std::sync::Once = std::sync::Once::new();
         FIRST_STATE.call_once(|| log::info!("dGPU: {gpu:?}"));
         let asleep = gpu.is_some_and(|g| g.asleep);
+        let confirmed_awake = gpu.is_some_and(|g| !g.asleep);
         DGPU_POWER.store(
             match gpu {
                 Some(g) if g.asleep => 2,
@@ -895,28 +1029,25 @@ pub fn spawn_gpu_telemetry_monitor() {
             },
             Ordering::Relaxed,
         );
-        awake_polls = if asleep {
-            0
-        } else {
+        awake_polls = if confirmed_awake {
             awake_polls.saturating_add(1)
+        } else {
+            0
         };
-        if asleep != was_asleep {
-            was_asleep = asleep;
-            log::info!(
-                "dGPU {}",
-                if asleep {
-                    "powered down; pausing telemetry"
-                } else {
-                    "awake; resuming telemetry"
-                }
-            );
-        }
         if asleep {
+            if logged_asleep != Some(true) {
+                logged_asleep = Some(true);
+                log::info!("dGPU powered down; pausing telemetry");
+            }
             clear_gpu_temp();
             GPU_POWER_CW.store(GPU_UNAVAILABLE, Ordering::Relaxed);
             last_watts = None;
             std::thread::sleep(GPU_POLL_INTERVAL);
             continue;
+        }
+        if smi_allowed(awake_polls) && logged_asleep != Some(false) {
+            logged_asleep = Some(false);
+            log::info!("dGPU awake; resuming telemetry");
         }
 
         let kmt_temp = gpu.and_then(|g| g.luid).and_then(d3dkmt_temperature);
@@ -933,11 +1064,16 @@ pub fn spawn_gpu_telemetry_monitor() {
         }
 
         let last = last_watts.map(|(at, temp)| (at.elapsed(), temp));
-        // An unreadable power state allows the sample, as before; only a fresh D3 blocks it.
+        // Gate only nvidia-smi tooltip power sampling when the display is off (D3DKMT
+        // above keeps feeding the fan guard for display-off renders). Require confirmed
+        // D0 polls and re-check PnP right before spawning nvidia-smi.
+        let need_smi_for_temp = kmt_temp.is_none();
+        let display_on = DISPLAY_ON.load(Ordering::Relaxed);
         if !smi_dropped
+            && (display_on || need_smi_for_temp)
             && smi_allowed(awake_polls)
             && watts_due(kmt_temp, last)
-            && !nvidia_gpu().is_some_and(|g| g.asleep)
+            && nvidia_gpu().is_some_and(|g| !g.asleep)
         {
             match nvidia_smi_sample() {
                 Ok((smi_temp, watts)) => {
@@ -951,8 +1087,15 @@ pub fn spawn_gpu_telemetry_monitor() {
                             "dGPU telemetry: first nvidia-smi sample {smi_temp} C, {watts:?} W"
                         );
                     });
-                    let temp = kmt_temp.unwrap_or(smi_temp);
-                    store_gpu_temp(temp);
+                    // Only publish temperature from nvidia-smi when D3DKMT did not already
+                    // publish one this round (avoids stamping a second observation).
+                    let temp = match kmt_temp {
+                        Some(t) => t,
+                        None => {
+                            store_gpu_temp(smi_temp);
+                            smi_temp
+                        }
+                    };
                     GPU_POWER_CW.store(
                         watts
                             .map(|w| (w * 100.0).round() as u32)
@@ -1075,30 +1218,65 @@ unsafe extern "system" fn power_wnd_proc(
     wparam: windows::Win32::Foundation::WPARAM,
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        power_wnd_proc_inner(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or(windows::Win32::Foundation::LRESULT(0))
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn power_wnd_proc_inner(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::System::Power::POWERBROADCAST_SETTING;
     use windows::Win32::System::SystemInformation::GetTickCount64;
     use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
     use windows::Win32::UI::WindowsAndMessaging::{
         DefWindowProcW, PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
-        PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, WM_POWERBROADCAST,
+        PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE,
+        WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
     };
 
     if msg == windows::Win32::UI::WindowsAndMessaging::WM_HOTKEY {
         HOTKEY_PRESSED.store(true, Ordering::Relaxed);
+        wake_main_loop();
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+    if msg == WM_WTSSESSION_CHANGE {
+        match wparam.0 as u32 {
+            WTS_SESSION_LOCK => {
+                SESSION_LOCKED.store(true, Ordering::Relaxed);
+                log::info!("session locked; pausing keyboard keep-alive");
+            }
+            WTS_SESSION_UNLOCK => {
+                SESSION_LOCKED.store(false, Ordering::Relaxed);
+                log::info!("session unlocked; resuming keyboard keep-alive");
+                wake_main_loop();
+            }
+            _ => {}
+        }
         return windows::Win32::Foundation::LRESULT(0);
     }
     if msg == WM_POWERBROADCAST {
         match wparam.0 as u32 {
             PBT_POWERSETTINGCHANGE => {
-                // SAFETY: for a PBT_POWERSETTINGCHANGE message Windows guarantees lparam points
-                // to a POWERBROADCAST_SETTING valid for the duration of this call; we only read it.
+                if lparam.0 == 0 {
+                    return windows::Win32::Foundation::LRESULT(1);
+                }
+                // SAFETY: for a non-null PBT_POWERSETTINGCHANGE message Windows guarantees
+                // lparam points to a POWERBROADCAST_SETTING valid for this call; we check
+                // DataLength before indexing Data[0].
                 let setting = &*(lparam.0 as *const POWERBROADCAST_SETTING);
-                if setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE {
+                if setting.PowerSetting == GUID_CONSOLE_DISPLAY_STATE && setting.DataLength >= 1 {
                     // Data[0]: 0 = off, 1 = on, 2 = dimmed. Treat dimmed as on.
                     let on = setting.Data[0] != 0;
                     let was_on = DISPLAY_ON.swap(on, Ordering::Relaxed);
                     let now = GetTickCount64();
                     if on {
+                        SUSPENDED.store(false, Ordering::Relaxed);
                         let off_at = DISPLAY_OFF_AT_MS.swap(0, Ordering::Relaxed);
                         let off_ms = if off_at == 0 {
                             0
@@ -1110,6 +1288,7 @@ unsafe extern "system" fn power_wnd_proc(
                             // Don't downgrade a pending Resume.
                             let _ =
                                 WAKE.compare_exchange(0, 2, Ordering::Relaxed, Ordering::Relaxed);
+                            wake_main_loop();
                         }
                     } else {
                         if was_on {
@@ -1125,7 +1304,9 @@ unsafe extern "system" fn power_wnd_proc(
             // latching a bool rather than counting) means the pair collapses into one
             // re-assert.
             PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                SUSPENDED.store(false, Ordering::Relaxed);
                 signal_resume();
+                wake_main_loop();
                 log::info!(
                     "system resume broadcast received ({})",
                     if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC {
@@ -1136,13 +1317,17 @@ unsafe extern "system" fn power_wnd_proc(
                 );
                 return windows::Win32::Foundation::LRESULT(1);
             }
-            // Logged, not acted on: which messages this machine sends around Modern Standby
-            // is exactly what has not been measured, and the log is the instrument.
             PBT_APMSUSPEND => {
+                SUSPENDED.store(true, Ordering::Relaxed);
+                wake_main_loop();
                 log::info!("system suspend broadcast received");
                 return windows::Win32::Foundation::LRESULT(1);
             }
-            PBT_APMPOWERSTATUSCHANGE => {}
+            PBT_APMPOWERSTATUSCHANGE => {
+                POWER_STATUS_CHANGED.store(true, Ordering::Relaxed);
+                wake_main_loop();
+                return windows::Win32::Foundation::LRESULT(1);
+            }
             other => log::info!("power broadcast {other:#x}"),
         }
     }
@@ -1165,10 +1350,13 @@ pub fn spawn_display_state_monitor() {
         use windows::Win32::System::Power::{
             RegisterPowerSettingNotification, RegisterSuspendResumeNotification,
         };
+        use windows::Win32::System::RemoteDesktop::{
+            WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+        };
         use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DispatchMessageW, GetMessageW, RegisterClassW, TranslateMessage,
-            DEVICE_NOTIFY_WINDOW_HANDLE, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE,
+            CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, RegisterClassW,
+            TranslateMessage, DEVICE_NOTIFY_WINDOW_HANDLE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE,
             WNDCLASSW,
         };
 
@@ -1191,6 +1379,9 @@ pub fn spawn_display_state_monitor() {
             return;
         }
 
+        // Hidden unshown top-level window (HWND(0), never ShowWindow'd, so invisible and
+        // never in Alt+Tab or taskbar). A message-only window (HWND_MESSAGE) does not
+        // receive broadcast WM_POWERBROADCAST messages such as PBT_APMPOWERSTATUSCHANGE.
         let hwnd: HWND = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class_name,
@@ -1200,7 +1391,7 @@ pub fn spawn_display_state_monitor() {
             0,
             0,
             0,
-            HWND_MESSAGE,
+            HWND(0),
             None,
             hinstance,
             None,
@@ -1210,22 +1401,9 @@ pub fn spawn_display_state_monitor() {
             return;
         }
 
-        // Two SEPARATE registrations, because they are two different mechanisms and only one
-        // of them was ever here.
-        //
-        // PBT_APMRESUMEAUTOMATIC / PBT_APMRESUMESUSPEND arrive as a WM_POWERBROADCAST
-        // *broadcast*, and a message-only window (HWND_MESSAGE, above) does not receive
-        // broadcasts -- that is the documented point of one. Registering for a power SETTING
-        // establishes delivery of that setting and nothing else, so the resume arm of
-        // power_wnd_proc was unreachable from the day it was written.
-        //
-        // This was not theory: the tray log's last `resume detected` line is 2026-07-25,
-        // the day the tick-gap heuristic was replaced by the broadcast, and Windows recorded
-        // nine Kernel-Power 107 resumes after that with no handler firing.
-        //
-        // RegisterSuspendResumeNotification is the fix: it is a TARGETED registration, so the
-        // messages are delivered to this window specifically rather than broadcast to
-        // top-level windows, which is what makes it work on a message-only window.
+        // Register targeted display-state and suspend/resume notifications explicitly as
+        // well, so Modern Standby (S0ix) wakes and display transitions are delivered
+        // reliably in addition to top-level WM_POWERBROADCAST (PBT_APMPOWERSTATUSCHANGE).
         let mut have_display = false;
         let mut have_resume = false;
 
@@ -1278,16 +1456,26 @@ pub fn spawn_display_state_monitor() {
             }
         }
 
+        let have_session =
+            if let Err(e) = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
+                log::warn!("display monitor: WTSRegisterSessionNotification failed: {e:?}");
+                false
+            } else {
+                true
+            };
+
         // Independent capabilities: losing display-state should not cost us resume, and vice
         // versa. Only an empty window is worth abandoning.
-        if !have_display && !have_resume && !have_hotkey {
+        if !have_display && !have_resume && !have_hotkey && !have_session {
             log::warn!("display monitor: no power notifications registered, thread exiting");
+            let _ = DestroyWindow(hwnd);
             return;
         }
         log::info!(
-            "display-state monitor running (display-state: {}, suspend/resume: {})",
+            "display-state monitor running (display-state: {}, suspend/resume: {}, session: {})",
             if have_display { "yes" } else { "NO" },
-            if have_resume { "yes" } else { "NO" }
+            if have_resume { "yes" } else { "NO" },
+            if have_session { "yes" } else { "NO" }
         );
 
         let mut msg = MSG::default();
@@ -1341,7 +1529,7 @@ const SYNAPSE_PROCESSES: &[&str] = &[
 /// service a user deliberately installed is worse than a tug-of-war they were told about.
 pub fn detect_synapse() -> Option<String> {
     let mut sys = System::new();
-    sys.refresh_processes();
+    sys.refresh_processes_specifics(ProcessRefreshKind::new());
     let found: Vec<String> = sys
         .processes()
         .values()
@@ -1351,7 +1539,7 @@ pub fn detect_synapse() -> Option<String> {
     (!found.is_empty()).then(|| {
         log::warn!(
             "Razer Synapse is running ({}); it may overwrite these settings. Enable \
-             'Keep settings enforced' or close Synapse.",
+             'Undo changes made by Synapse' or close Synapse.",
             found.join(", ")
         );
         "Razer Synapse is running (it may fight these settings)".to_string()
@@ -1631,8 +1819,11 @@ impl librazer::cpu_cap::PowerPlan for PowerSettings {
             let status = unsafe { (procs.set_active)(root, &guid) };
             anyhow::ensure!(status == 0, "PowerSetActiveScheme returned {status}");
             // Activating must not move the Settings slider, which the tray may be matching.
+            // Log instead of failing the cap write if restoring the overlay fails.
             if let Some(mode) = power_mode {
-                set_power_overlay(mode, "the mode it had")?;
+                if let Err(e) = set_power_overlay(mode, "the mode it had") {
+                    log::warn!("CPU cap: could not restore Windows power mode overlay: {e:?}");
+                }
             }
         }
         anyhow::ensure!(
