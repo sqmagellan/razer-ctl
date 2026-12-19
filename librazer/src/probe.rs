@@ -949,6 +949,23 @@ mod tests {
     }
 
     #[test]
+    fn tray_report_round_trips_and_contains_only_reads() {
+        let model = blade16();
+        let machine = machine(&model);
+        let sim = SimTransport::new(model);
+        let report = run(&sim, machine, "razer-tray test");
+        let saved: Capture = serde_json::from_str(&report.to_json().unwrap()).unwrap();
+        assert_eq!(saved, report);
+        assert_eq!(saved.mode, "read-only");
+        assert_eq!(saved.steps.len(), READS.len() + 2 * FAN_ACTUAL_ROUNDS);
+        assert!(saved
+            .steps
+            .iter()
+            .flat_map(|s| &s.exchanges)
+            .all(|e| e.command & 0x80 != 0));
+    }
+
+    #[test]
     fn the_probe_only_reads() {
         for r in READS {
             assert_ne!(

@@ -1,9 +1,9 @@
 //! The "Game rules" submenu: a check mark per app rule to turn it on or off, the rule that is
-//! running marked, and "Edit rules..." to open the rules by hand.
+//! running marked, and "Edit config and view guide..." to open the rules by hand.
 //!
 //! The tray saves the config with serde, which drops every comment, so the explanation of the
 //! rule format can't live in the config. It lives in [`HELP_FILE`], beside the config: the tray
-//! writes a fresh copy each time "Edit rules..." is picked and opens it next to the config, so
+//! writes a fresh copy each time "Edit config and view guide..." is picked and opens it next to the config, so
 //! it always matches the build that wrote it.
 
 use std::path::{Path, PathBuf};
@@ -15,10 +15,10 @@ use crate::state::AppProfile;
 /// Menu id prefix of a rule's check mark: `rule_toggle:<index>:<fingerprint>`.
 const TOGGLE_PREFIX: &str = "rule_toggle:";
 
-/// Menu id of "Edit rules...".
+/// Menu id of "Edit config and view guide...".
 pub const EDIT_ID: &str = "edit_rules";
 
-/// The guide "Edit rules..." opens beside the config.
+/// The guide "Edit config and view guide..." opens beside the config.
 pub const HELP_FILE: &str = "game-rules-help.txt";
 
 /// The menu id of rule `index`. It carries a fingerprint of the whole rule too, so a click on
@@ -113,7 +113,7 @@ back when the program closes.
 The rules live in {config_name}, the other file that just opened:
     {config}
 
-This guide is rewritten each time you pick "Edit rules...". Changes here are
+This guide is rewritten each time you pick "Edit config and view guide...". Changes here are
 not kept.
 
 
@@ -122,7 +122,7 @@ TURNING A RULE ON OR OFF
 Use the check marks under "Game rules" in the tray menu. The rule in force
 says "(running)".
 
-"Rules window..." in the same menu adds, changes and deletes rules. Edit the
+"Manage rules..." in the same menu adds, changes and deletes rules. Edit the
 file only for settings the window doesn't show (lighting, charge limit, more
 than one app); the window keeps them.
 
@@ -213,7 +213,8 @@ keyboard_effect = "Spectrum"
 keyboard_color = "FollowPerfMode"
     A keyboard color instead of an effect, on laptops whose menu offers
     keyboard colors. "FollowPerfMode" uses the color of the tray icon. For
-    your own colors, give one per keyboard row, top to bottom (six rows):
+    a solid color, repeat one value six times. Different row colors need
+    a keyboard with a Row colors menu. The rows go from top to bottom.
         keyboard_color = { Rows = ["#ff0000", "#ff0000", "#ff0000", "#ff0000", "#ff0000", "#ff0000"] }
 
 cpu_max_mhz = 3600

@@ -494,13 +494,13 @@ const KBD_WAVE_DIR: u8 = 0x01;
 /// (P0 read status 0x02 = success, not an arg echo). Effect ids are the extended-matrix values
 /// (openrazer `razerchromacommon.c`): Off=0x00, Breathing(random)=0x02, Spectrum=0x03, Wave=0x04.
 pub fn set_keyboard_effect(device: &impl HidTransport, effect: KeyboardEffect) -> Result<()> {
-    let args: Vec<u8> = match effect {
-        KeyboardEffect::Off => vec![KBD_STORE_VAR, KBD_LED_BACKLIGHT, 0x00],
-        KeyboardEffect::Breathing => vec![KBD_STORE_VAR, KBD_LED_BACKLIGHT, 0x02],
-        KeyboardEffect::Spectrum => vec![KBD_STORE_VAR, KBD_LED_BACKLIGHT, 0x03],
-        KeyboardEffect::Wave => vec![KBD_STORE_VAR, KBD_LED_BACKLIGHT, 0x04, KBD_WAVE_DIR],
+    let args: &[u8] = match effect {
+        KeyboardEffect::Off => &[KBD_STORE_VAR, KBD_LED_BACKLIGHT, 0x00],
+        KeyboardEffect::Breathing => &[KBD_STORE_VAR, KBD_LED_BACKLIGHT, 0x02],
+        KeyboardEffect::Spectrum => &[KBD_STORE_VAR, KBD_LED_BACKLIGHT, 0x03],
+        KeyboardEffect::Wave => &[KBD_STORE_VAR, KBD_LED_BACKLIGHT, 0x04, KBD_WAVE_DIR],
     };
-    device.send(Packet::new(0x0f02, &args))?;
+    device.send(Packet::new(0x0f02, args))?;
     Ok(())
 }
 
@@ -513,8 +513,8 @@ pub fn set_keyboard_effect(device: &impl HidTransport, effect: KeyboardEffect) -
 /// Breathing -> 2, Off -> 0. Confirmed to be a real EC read rather than a process-local
 /// cache by writing in one `razer-cli` process and reading in another.
 ///
-/// A `None` return means the EC reported an effect id we do not model (e.g. Reactive or
-/// Static, which need driver mode and a host color, so we deliberately don't offer them).
+/// A `None` return means the EC reported an extended effect id we do not model.
+/// This register cannot tell us which static RGB the tray last requested.
 /// That is not an error -- it just means "something we didn't set", and callers should
 /// treat it as unknown rather than fighting it.
 pub fn get_keyboard_effect(device: &impl HidTransport) -> Result<Option<KeyboardEffect>> {
@@ -538,6 +538,70 @@ pub fn get_keyboard_effect(device: &impl HidTransport) -> Result<Option<Keyboard
     })
 }
 
+/// Use only the color protocol supported by this keyboard. On the 2019
+/// Advanced the standard matrix static effect takes RGB directly (OpenRazer
+/// razerkbd_driver.c and razerchromacommon.c, 0x030a, transaction 0xff).
+/// This is separate from the stored extended effect read through 0x0f82.
+pub fn set_keyboard_color(
+    device: &impl HidTransport,
+    pid: u16,
+    frame: &crate::keyboard::Frame,
+) -> Result<()> {
+    if crate::keyboard::supports_custom_frame(pid) {
+        return set_keyboard_frame(device, frame);
+    }
+    ensure!(
+        crate::keyboard::supports_static(pid),
+        "keyboard colors are not mapped for this model ({pid:#06x})"
+    );
+    let color = frame[0][0];
+    ensure!(
+        frame.iter().flatten().all(|c| *c == color),
+        "this keyboard supports only a single static color"
+    );
+    // On the Mid 2019 Blade the effect activates the entire saved LED record,
+    // including its brightness. Preserve the live Fn-key level, even zero.
+    // Source: OpenBlade's RZ09-0301 MCU findings (linked in CHANGELOG).
+    let prior = if pid == 0x0245 {
+        Some(active_brightness(device).context("reading brightness before changing color")?)
+    } else {
+        None
+    };
+    let applied = device.send(Packet::new_with_tx(
+        0x030a,
+        &[0x06, color.r, color.g, color.b],
+        0xff,
+    ));
+    // Even a lost reply can follow a successful write. Never repeat the effect
+    // to check it, and never write a brightness based on a malformed reply.
+    // The color's own error comes first: it decides "unsupported" versus "retry".
+    let restored = prior.map(|level| {
+        preserve_brightness(device, level).context("checking brightness after changing color")
+    });
+    applied?;
+    restored.unwrap_or(Ok(()))
+}
+
+fn active_brightness(device: &impl HidTransport) -> Result<u8> {
+    let reply = device.send(Packet::new(0x0383, &[0, KBD_LED_BACKLIGHT, 0]))?;
+    ensure!(
+        reply.data_len() >= 3 && reply.get_args().starts_with(&[0, KBD_LED_BACKLIGHT]),
+        "invalid active keyboard brightness response"
+    );
+    Ok(reply.get_args()[2])
+}
+
+fn preserve_brightness(device: &impl HidTransport, level: u8) -> Result<()> {
+    if active_brightness(device)? != level {
+        device.send(Packet::new(0x0303, &[0, KBD_LED_BACKLIGHT, level]))?;
+        ensure!(
+            active_brightness(device)? == level,
+            "keyboard brightness was not restored"
+        );
+    }
+    Ok(())
+}
+
 /// Show a custom color frame (see [`crate::keyboard`]): one `0x030b` write per row,
 /// `[0xff, row, first col, last col, RGB x 16]`, then `0x030a [custom, no-store]` to display
 /// them. Works in Normal device mode, so the Fn keys keep working; not stored in the EC.
@@ -546,11 +610,13 @@ pub fn set_keyboard_frame(
     frame: &crate::keyboard::Frame,
 ) -> Result<()> {
     use crate::keyboard::COLS;
+    let mut args = [0; 4 + 3 * COLS];
+    args[0] = 0xff;
+    args[3] = (COLS - 1) as u8;
     for (row, colors) in frame.iter().enumerate() {
-        let mut args = Vec::with_capacity(4 + 3 * COLS);
-        args.extend_from_slice(&[0xff, row as u8, 0, (COLS - 1) as u8]);
-        for c in colors {
-            args.extend_from_slice(&[c.r, c.g, c.b]);
+        args[1] = row as u8;
+        for (pixel, c) in args[4..].as_chunks_mut::<3>().0.iter_mut().zip(colors) {
+            *pixel = [c.r, c.g, c.b];
         }
         device.send(Packet::new(0x030b, &args))?;
     }
@@ -992,6 +1058,86 @@ mod tests {
             mock.sent(),
             vec![(0x0302, vec![1, 4, 2]), (0x0300, vec![1, 4, 1])]
         );
+    }
+
+    #[test]
+    fn static_color_on_2019_advanced_is_one_standard_matrix_write() {
+        use crate::keyboard::{Rgb, COLS, ROWS};
+        let mut frame = [[Rgb::new(0x12, 0x34, 0x56); COLS]; ROWS];
+        let device = MockTransport::with_responder(|packet| {
+            let wire: Vec<u8> = packet.into();
+            assert_eq!(wire[1], 0xff);
+            reply(&[])
+        });
+        for pid in [0x023a, 0x024b] {
+            set_keyboard_color(&device, pid, &frame).unwrap();
+        }
+        assert_eq!(device.sent(), vec![(0x030a, vec![6, 0x12, 0x34, 0x56]); 2]);
+        for pid in [0, 0x023b, 0x0246, 0x02a0] {
+            assert!(set_keyboard_color(&device, pid, &frame).is_err());
+        }
+        frame[5][15] = Rgb::BLACK;
+        assert!(set_keyboard_color(&device, 0x023a, &frame).is_err());
+        assert_eq!(device.sent_count(), 2);
+    }
+
+    #[test]
+    fn mid_2019_preserves_active_brightness_and_verifies_only_needed_repairs() {
+        use crate::keyboard::{Rgb, COLS, ROWS};
+        let frame = [[Rgb::BLACK; COLS]; ROWS];
+        for (before, after, final_level) in [(0, 128, 0), (89, 89, 89), (201, 0, 201), (72, 10, 10)]
+        {
+            let levels = std::cell::RefCell::new([before, after, final_level].into_iter());
+            let device = MockTransport::with_responder(move |p| match p.command() {
+                0x0383 => Packet::new(0x0383, &[0, 5, levels.borrow_mut().next().unwrap()]),
+                0x030a => {
+                    let raw: Vec<u8> = p.into();
+                    assert_eq!(raw[1], 0xff);
+                    reply(&[])
+                }
+                0x0303 => reply(&[]),
+                _ => panic!("unexpected command"),
+            });
+            assert_eq!(
+                set_keyboard_color(&device, 0x0245, &frame).is_ok(),
+                before == final_level
+            );
+            let read = (0x0383, vec![0, 5, 0]);
+            let mut expected = vec![read.clone(), (0x030a, vec![6, 0, 0, 0]), read.clone()];
+            if before != after {
+                expected.extend([(0x0303, vec![0, 5, before]), read]);
+            }
+            assert_eq!(device.sent(), expected);
+        }
+        for invalid in [vec![0, 5], vec![1, 5, 128], vec![0, 4, 128]] {
+            let device = MockTransport::with_responder(move |_| Packet::new(0x0383, &invalid));
+            assert!(set_keyboard_color(&device, 0x0245, &frame).is_err());
+            assert_eq!(device.sent_count(), 1);
+        }
+    }
+
+    #[test]
+    fn mid_2019_reports_the_color_error_ahead_of_a_brightness_error() {
+        use crate::keyboard::{Rgb, COLS, ROWS};
+        let frame = [[Rgb::BLACK; COLS]; ROWS];
+        let reads = std::cell::Cell::new(0);
+        let device = MockTransport::with_fallible_responder(move |p| match p.command() {
+            0x0383 => {
+                reads.set(reads.get() + 1);
+                // The read before the color works; the one after it is malformed.
+                let level: &[u8] = if reads.get() == 1 {
+                    &[0, 5, 80]
+                } else {
+                    &[0, 5]
+                };
+                Ok(Packet::new(0x0383, level))
+            }
+            _ => Err(anyhow::Error::new(
+                crate::packet::ResponseError::NotSupported,
+            )),
+        });
+        let err = set_keyboard_color(&device, 0x0245, &frame).unwrap_err();
+        assert!(crate::error::is_not_supported(&err), "{err:#}");
     }
 
     #[test]

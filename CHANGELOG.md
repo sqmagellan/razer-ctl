@@ -4,6 +4,37 @@ Release history for this fork: the README has current behavior, this file how it
 Hardware claims were checked on a Razer Blade 16 (2023), `RZ09-0483`, PID `0x029F`, Windows 11,
 unless a user report is cited.
 
+## Unreleased
+
+- Added **Keyboard lighting → Static color** with presets and a Windows color picker.
+  `razer-cli auto kbd-lighting static 0050ff` requests a steady blue. For [#17](../../issues/17)
+  the Blade 15 Advanced (2019, Mercury and Late 2019) uses the standard static command
+  (`0x030a`, transaction `0xff`, effect `0x06` and RGB). This path has simulator coverage only.
+  Protocol references include OpenRazer's [keyboard driver](https://github.com/openrazer/openrazer/blob/d2ef6275b0a4b8accc30df10993dd0c2ed7f26dd/driver/razerkbd_driver.c#L3086-L3128)
+  and [matrix effects](https://github.com/openrazer/openrazer/blob/d2ef6275b0a4b8accc30df10993dd0c2ed7f26dd/driver/razerchromacommon.c#L274-L282).
+  The Blade 16 retains its row writes and battery bar.
+  Picked colors are sent unchanged, so the keys show an approximation (checked by eye on `0x029F`).
+- Preserve live keyboard brightness on the Mid 2019 Blade (`0x0245`) when selecting a static
+  color. OpenBlade's [firmware review](https://github.com/OpenBladeProject/openblade-core/blob/d25b1fa5765c5274f6f5a7d850386e27713becc1/docs/source-reviewed-rz09-0301.md#L67-L100)
+  and [MCU findings](https://github.com/OpenBladeProject/openblade-core/blob/d25b1fa5765c5274f6f5a7d850386e27713becc1/evidence/source-reviewed-blades/2026-11-13-rz09-0301-lighting-mcu.json#L16-L25)
+  indicate that selecting an effect can also load the saved brightness. The fix checks the
+  active level before and after and only writes brightness if it changed. Tested in simulation.
+- Let users edit the other power profile without plugging in or unplugging. Changes stay
+  in the settings file until the laptop switches power sources.
+- Added **Save diagnostic report…** to the tray. It runs the read-only CLI probe locally.
+- Pause optional GPU readings after a minute of inactivity, on lock or with the display off.
+  Keep thermal monitoring available to the fan guard.
+- Added Windows CI checks for release size, menu resource growth and idle CPU time.
+- Fixed an effect selection during a game rule leaving a saved color in charge after the rule ends.
+  The tray now reports rejected colors and stops retrying them on each input poll.
+- Clarified power profiles, idle lighting, brightness, fan settings and game rules.
+  The rule editor accepts pasted executable paths. The tray lists GPU apps and asks before
+  force-closing them. Both tools skip processes whose names do not match the GPU report.
+- Protected newer settings edits during saves and resets. Invalid settings backups no longer
+  overwrite one another when created in the same second.
+- Removed the final eight-second wait after device detection fails and prevented a reconnect
+  from applying the previous device's profile to a different USB PID.
+
 ## 0.9.9: Mini-LED panel mode, charger and fan guards, and efficiency fixes (2026-12-07)
 
 Tested on `0x029F` (2026-11-19 and 20): panel mode writes and reads back both ways. Two Apple USB-C

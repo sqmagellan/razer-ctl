@@ -1,5 +1,5 @@
 #![cfg_attr(not(target_os = "windows"), allow(dead_code))]
-//! What the "Rules window..." dialogs show and how their fields map to a rule, apart from
+//! What the "Manage rules..." dialogs show and how their fields map to a rule, apart from
 //! the Win32 code (rules_window.rs), so it is tested on any host.
 //!
 //! The dialogs edit only the settings they show. Everything else a rule holds (lighting,
@@ -117,8 +117,14 @@ impl RuleForm {
     /// `base` with the form's fields written in: the rule to save. `Err` is a message for
     /// the user.
     pub fn to_rule(&self, base: &AppProfile, fan_max: u16) -> Result<AppProfile, String> {
-        let app = self.app.trim();
-        if app.is_empty() {
+        // Process matching uses the executable name, even for a pasted path.
+        let input = self.app.trim();
+        let path = input
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(input);
+        let app = path.rsplit(['/', '\\']).next().unwrap_or_default().trim();
+        if app.is_empty() || app.contains('"') {
             return Err("Pick the app, or type its file name, like game.exe.".into());
         }
         let priority: i32 = self
@@ -182,7 +188,7 @@ impl RuleForm {
         let mut v = vec![
             (Fans::DontChange, "Don't change"),
             (Fans::Auto, "Auto"),
-            (Fans::Max, "Max"),
+            (Fans::Max, "Max manual RPM"),
         ];
         if self.fans == Fans::AsInFile {
             v.push((Fans::AsInFile, "As in the file"));
@@ -377,6 +383,17 @@ mod tests {
             .fan_choices()
             .iter()
             .any(|(f, _)| *f == Fans::AsInFile));
+    }
+
+    #[test]
+    fn pasted_paths_match_the_name_windows_reports() {
+        let mut form = RuleForm::new_rule();
+        form.app = r#""C:\My Games\Example.exe""#.into();
+        let rule = form.to_rule(&AppProfile::default(), FAN_MAX).unwrap();
+        assert_eq!(rule.process, "Example.exe");
+        assert!(rule.matches(&["example.exe".into()]));
+        form.app = r"C:\Games\".into();
+        assert!(form.to_rule(&rule, FAN_MAX).is_err());
     }
 
     #[test]

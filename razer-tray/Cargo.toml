@@ -1,6 +1,6 @@
 [package]
 name = "razer-tray"
-version = "0.9.9"
+version = "0.9.10-rc.1"
 edition = "2021"
 
 authors = ["sqmagellan, forked from blauzim and Tarek Dakhran"]
@@ -38,3 +38,7 @@ winreg = "0.52"
 # image decoder is linked into the shipped executable. It used to be a regular
 # dependency for a runtime decode of six fixed icons.
 image = "0.24.9"
+
+[target.'cfg(windows)'.dev-dependencies]
+# Only the isolated resource test queries this process's private memory.
+windows = { version = "0.56.0", features = ["Win32_System_ProcessStatus"] }

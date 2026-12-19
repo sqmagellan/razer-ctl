@@ -33,6 +33,29 @@ tests drive the real handlers against a simulated EC (`librazer::sim`). With `--
 Windows also run `cargo test -p razer-tray`; it is the only local run of the tray tests (CI runs
 them on its Windows job).
 
+### Windows resource and device checks
+
+Run the resource test alone so other tests don't skew the process counters.
+
+```powershell
+cargo test --locked --release --target x86_64-pc-windows-msvc -p razer-tray -- --ignored --exact resource_tests::tray_resource_budget --nocapture
+```
+
+CI limits the release tray executable to 3 MiB. The isolated test builds real Windows menus
+and starts the GPU worker in its parked state. After warm-up, 200 menu rebuilds must stay
+within 2 MiB of private memory growth, 16 MiB total private memory, eight additional handles
+and eight additional GUI objects. Six one-second idle ticks must consume less than 100 ms
+of process CPU time. These initial limits cover the test process. Use a running tray on
+hardware to measure a full session with drivers, polling and a real workload.
+
+On a Blade, optionally test report generation by setting `RAZER_TEST_REPORT` to a new JSON
+file path and running the following command. It reads the device and skips the file picker.
+Review the file before sharing. This test runs only when explicitly selected with `--ignored`.
+
+```powershell
+cargo test --locked --release -p razer-tray -- --ignored --exact diagnostics::hardware_read_only_report
+```
+
 ### Where code goes
 
 **`librazer` is the testable core**: HID protocol, device model and every pure helper. It builds and

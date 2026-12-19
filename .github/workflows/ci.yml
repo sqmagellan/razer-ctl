@@ -97,6 +97,15 @@ jobs:
       # this they were hand-run on a physical Blade, which is not a gate.
       - name: Run razer-tray tests
         run: cargo test --locked --release --target x86_64-pc-windows-msvc -p razer-tray -p razer-cli
+      # Separate process so concurrent tests can't inflate CPU and handle counts.
+      # Exact filter excludes the opt-in hardware diagnostic.
+      - name: Check tray size and idle resources
+        shell: pwsh
+        run: |
+          $bytes = (Get-Item target/x86_64-pc-windows-msvc/release/razer-tray.exe).Length
+          Write-Host "Release tray size $bytes bytes"
+          if ($bytes -gt 3MB) { throw "Tray exceeds the 3 MiB release budget" }
+          cargo test --locked --release --target x86_64-pc-windows-msvc -p razer-tray -- --ignored --exact resource_tests::tray_resource_budget --nocapture
 
   build-linux:
     runs-on: ubuntu-latest

@@ -164,6 +164,15 @@ pub struct Capture {
     pub restored: Option<String>,
 }
 
+impl Capture {
+    /// Both tools export the same reviewable JSON file, including the final newline.
+    pub fn to_json(&self) -> serde_json::Result<String> {
+        let mut json = serde_json::to_string_pretty(self)?;
+        json.push('\n');
+        Ok(json)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Machine {
     #[serde(with = "hex_u16")]

@@ -59,9 +59,50 @@ pub fn is_protected_process(name: &str) -> bool {
     })
 }
 
+/// A named compute process from nvidia-smi. A PID alone can be recycled
+/// between the query and the OS lookup. Skip placeholders and ambiguous rows.
+pub fn gpu_candidate(line: &str) -> Option<(u32, &str)> {
+    let (path, pid) = line.rsplit_once(',')?;
+    let pid = pid.trim().parse::<u32>().ok()?;
+    let path = path.trim().trim_matches('"');
+    if path.eq_ignore_ascii_case("N/A") {
+        return None;
+    }
+    let name = path.rsplit(['\\', '/']).next()?.trim();
+    if pid == 0
+        || name.is_empty()
+        || name.starts_with('[')
+        || name.eq_ignore_ascii_case("Insufficient Permissions")
+        || is_protected_process(name)
+    {
+        return None;
+    }
+    Some((pid, name))
+}
+
+/// Whether the OS's name for a process is the one nvidia-smi reported.
+/// Linux keeps only the first 15 bytes of a process name.
+pub fn same_process_name(os_name: &str, reported: &str) -> bool {
+    os_name.eq_ignore_ascii_case(reported)
+        || (cfg!(target_os = "linux")
+            && os_name.len() == 15
+            && reported.as_bytes().starts_with(os_name.as_bytes()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_truncated_linux_name_still_matches() {
+        assert!(same_process_name("Game.EXE", "game.exe"));
+        assert!(!same_process_name("game.exe", "game2.exe"));
+        assert_eq!(
+            same_process_name("a_long_process_", "a_long_process_name"),
+            cfg!(target_os = "linux")
+        );
+        assert!(!same_process_name("short", "shorter"));
+    }
 
     #[test]
     fn protects_shell_and_compositor_case_insensitively() {
@@ -91,6 +132,26 @@ mod tests {
         assert!(!is_protected_process("NVIDIA Overlay.exe"));
         // A substring of a protected name must not false-match.
         assert!(!is_protected_process("notexplorer.exe"));
+    }
+
+    #[test]
+    fn gpu_candidates_require_a_name_and_a_valid_pid() {
+        assert_eq!(
+            gpu_candidate(r"C:\Games\My Game.exe, 124"),
+            Some((124, "My Game.exe"))
+        );
+        for bad in [
+            "",
+            "game.exe, 0",
+            ", 42",
+            "game.exe, ?",
+            "[Not Found], 44",
+            "Insufficient Permissions, 10",
+            "C:\\Windows\\DWM.EXE, 42",
+            "N/A, 3",
+        ] {
+            assert_eq!(gpu_candidate(bad), None, "{bad}");
+        }
     }
 
     #[test]

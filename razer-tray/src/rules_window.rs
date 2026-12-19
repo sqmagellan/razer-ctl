@@ -1,4 +1,4 @@
-//! "Rules window...": two plain Win32 dialogs for the game rules, a list (check box per
+//! "Manage rules...": two plain Win32 dialogs for the game rules, a list (check box per
 //! rule, Add, Edit, Delete) and a rule editor. No UI framework: dialog templates built in
 //! memory, the stock ListView, combo box, edit and button controls, and comctl32 v6 for
 //! the current Windows look (razer-tray's manifest, see build.rs).
@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::state::{AppProfile, PerfMode};
 
-/// Menu id of "Rules window...".
+/// Menu id of "Manage rules...".
 pub const OPEN_ID: &str = "rules_window";
 
 /// What the main loop publishes for the window.
@@ -91,7 +91,7 @@ pub fn open(link: Link) {
 
 #[cfg(not(target_os = "windows"))]
 pub fn open(_link: Link) {
-    log::info!("the rules window is Windows-only; use \"Edit rules...\"");
+    log::info!("the rules window is Windows-only; use \"Edit config and view guide...\"");
 }
 
 /// A dialog template built in memory (`DLGTEMPLATEEX`), in dialog units, so Windows
@@ -528,7 +528,7 @@ mod win {
                 );
                 t.item(
                     Class::Atom(STATIC),
-                    "Each rule switches the laptop's mode while its app runs. Untick a rule to pause it.",
+                    "Rules apply while their apps run. Uncheck a rule to pause it.",
                     0xffff,
                     CHILD,
                     0,
@@ -638,9 +638,10 @@ mod win {
                 };
                 let _ = windows::Win32::UI::WindowsAndMessaging::MapDialogRect(hwnd, &mut rect);
                 let unit = rect.right as f32 / 120.0;
-                for (i, (title, dlu)) in [("Rule", 140.0), ("App", 70.0), ("Power mode", 80.0)]
-                    .into_iter()
-                    .enumerate()
+                for (i, (title, dlu)) in
+                    [("Rule", 140.0), ("App", 70.0), ("Performance mode", 80.0)]
+                        .into_iter()
+                        .enumerate()
                 {
                     let w = wide(title);
                     let col = LvColumn {
@@ -968,7 +969,7 @@ mod win {
         )
         .item(
             Class::Atom(STATIC),
-            "Running apps; ones using the graphics card first.",
+            "Choose an app or type its .exe file name.",
             0xffff,
             CHILD,
             0,
@@ -983,7 +984,7 @@ mod win {
             0,
             (7, 72, 260, 82),
         );
-        label(&mut t, "&Power mode:", 0xffff, 85);
+        label(&mut t, "&Performance mode:", 0xffff, 85);
         t.item(
             Class::Atom(COMBOBOX),
             "",
@@ -1052,11 +1053,11 @@ mod win {
         )
         .item(
             Class::Atom(STATIC),
-            "MHz",
+            "MHz (AC only)",
             0xffff,
             CHILD,
             0,
-            (175, 135, 20, 8),
+            (175, 135, 86, 10),
         );
         // When to apply
         t.item(
@@ -1094,7 +1095,7 @@ mod win {
         )
         .item(
             Class::Atom(BUTTON),
-            "OK",
+            "Save",
             IDOK,
             CHILD | WS_TABSTOP | WS_GROUP | BS_DEFPUSHBUTTON,
             0,

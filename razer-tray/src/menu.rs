@@ -6,7 +6,7 @@ use anyhow::Result;
 use std::collections::HashMap;
 use strum::IntoEnumIterator;
 
-use librazer::keyboard::{KeyboardColor, KeyboardPreset};
+use librazer::keyboard::{self, KeyboardColor, KeyboardPreset};
 use librazer::panel::PanelMode;
 use librazer::types::{BatteryCare, CpuBoost, GpuBoost, KeyboardEffect, LightsAlwaysOn, LogoMode};
 use librazer::unsupported::{Optional, Unsupported};
@@ -40,8 +40,6 @@ pub struct MenuOptions<'a> {
     pub windows_power_mode: Option<&'a str>,
     /// Refresh rates the display offers at its current resolution; empty hides the submenu.
     pub refresh_rates: &'a [u32],
-    /// This model's keyboard geometry is mapped, so custom colors can be offered.
-    pub custom_colors: bool,
     /// Settings this laptop lacks: their submenus are shown disabled.
     pub unsupported: Unsupported,
     /// Named colors for the Keyboard lighting submenu.
@@ -50,6 +48,10 @@ pub struct MenuOptions<'a> {
     pub battery_bar: bool,
     /// Which profile the header says the picks go to.
     pub ac_power: bool,
+    /// Some(target) edits a saved profile without applying it. None follows the laptop.
+    pub edit_profile: Option<bool>,
+    pub can_edit: bool,
+    pub other_unset: bool,
     /// The app rules, for the "Game rules" submenu.
     pub rules: &'a [AppProfile],
     /// The rule in force now (an index into `rules`), marked "(running)".
@@ -92,6 +94,20 @@ pub fn panel_label(mode: PanelMode, panel: crate::program::PanelState) -> String
     }
 }
 
+/// Events already queued when the user returns to the live profile must
+/// never apply a saved-only pick to the laptop, or vice versa.
+pub fn edit_prefix(edit: Option<bool>) -> &'static str {
+    match edit {
+        Some(true) => "saved-ac:",
+        Some(false) => "saved-battery:",
+        None => "",
+    }
+}
+
+pub const EDIT_AC: &str = "edit_saved_ac";
+pub const EDIT_BATTERY: &str = "edit_saved_battery";
+pub const DONE: &str = "return_to_live";
+
 /// Build the full tray menu and its event-handler map. The menu reflects `dstate`
 /// (current intent) via checkmarks.
 //
@@ -112,11 +128,13 @@ pub fn build(
         match_power_mode,
         windows_power_mode,
         refresh_rates,
-        custom_colors,
         unsupported,
         keyboard_presets,
         battery_bar,
         ac_power,
+        edit_profile,
+        can_edit,
+        other_unset,
         rules,
         running_rule,
         guard_notes,
@@ -153,19 +171,65 @@ pub fn build(
             None,
         ))?;
     }
-    // Which saved profile the picks below go to. The tray keeps one for plugged in and one
-    // for battery and switches between them by itself, which the menu never used to say.
-    menu.append(&MenuItem::new(
-        if ac_power {
-            "Plugged in: changes apply while plugged in"
-        } else {
-            "On battery: changes apply while on battery"
-        },
-        false,
-        None,
-    ))?;
-    for note in guard_notes {
-        menu.append(&MenuItem::new(note, false, None))?;
+    let prefix = edit_prefix(edit_profile);
+    let live = edit_profile.is_none();
+    let usb_c_hold = live && usb_c_hold;
+    if let Some(ac) = edit_profile {
+        menu.append(&MenuItem::with_id(
+            DONE,
+            if ac {
+                "Done editing plugged-in profile"
+            } else {
+                "Done editing battery profile"
+            },
+            true,
+            None,
+        ))?;
+        menu.append(&MenuItem::new(
+            if ac {
+                "Changes apply next time you plug in"
+            } else {
+                "Changes apply next time you unplug"
+            },
+            false,
+            None,
+        ))?;
+        if other_unset {
+            menu.append(&MenuItem::new(
+                "First edit copies the other settings from the active profile",
+                false,
+                None,
+            ))?;
+        }
+    } else {
+        menu.append(&MenuItem::new(
+            if config_problem.is_some() {
+                "Changes apply temporarily and won't be saved"
+            } else if ac_power {
+                "Editing the plugged-in profile"
+            } else {
+                "Editing the battery profile"
+            },
+            false,
+            None,
+        ))?;
+        if can_edit {
+            let label = match (ac_power, other_unset) {
+                (true, false) => "Edit battery profile",
+                (false, false) => "Edit plugged-in profile",
+                (true, true) => "Set up battery profile from plugged-in settings",
+                (false, true) => "Set up plugged-in profile from battery settings",
+            };
+            menu.append(&MenuItem::with_id(
+                if ac_power { EDIT_BATTERY } else { EDIT_AC },
+                label,
+                true,
+                None,
+            ))?;
+        }
+        for note in guard_notes {
+            menu.append(&MenuItem::new(note, false, None))?;
+        }
     }
     menu.append(&PredefinedMenuItem::separator())?;
 
@@ -180,7 +244,7 @@ pub fn build(
         (PerfMode::Performance, "Performance"),
         (PerfMode::Hyperboost, "Hyperboost"),
     ] {
-        let id = format!("{:?}", mode);
+        let id = format!("{prefix}{:?}", mode);
         perf_modes.append(&CheckMenuItem::with_id(
             id.clone(),
             perf_label(label, mode, usb_c_hold),
@@ -202,7 +266,7 @@ pub fn build(
     // custom
     let cpu_boosts: Vec<CheckMenuItem> = CpuBoost::iter()
         .map(|boost| {
-            let event_id = format!("cpu_boost:{:?}", boost);
+            let event_id = format!("{prefix}cpu_boost:{:?}", boost);
             event_handlers.insert(event_id.clone(), dstate.delta(boost));
             let checked = matches!(dstate.perf_mode, PerfMode::Custom(b, _) if b == boost);
             CheckMenuItem::with_id(event_id, format!("{:?}", boost), !checked, checked, None)
@@ -211,7 +275,7 @@ pub fn build(
 
     let gpu_boosts: Vec<CheckMenuItem> = GpuBoost::iter()
         .map(|boost| {
-            let event_id = format!("gpu_boost:{:?}", boost);
+            let event_id = format!("{prefix}gpu_boost:{:?}", boost);
             event_handlers.insert(event_id.clone(), dstate.delta(boost));
             let checked = matches!(dstate.perf_mode, PerfMode::Custom(_, b) if b == boost);
             CheckMenuItem::with_id(event_id, format!("{:?}", boost), !checked, checked, None)
@@ -246,9 +310,9 @@ pub fn build(
             ..*dstate
         }
     };
-    event_handlers.insert("max_fan".to_string(), max_fan_target);
+    event_handlers.insert(format!("{prefix}max_fan"), max_fan_target);
     let max_fan_item = CheckMenuItem::with_id(
-        "max_fan",
+        format!("{prefix}max_fan"),
         label_for("Max fan speed", Optional::MaxFan),
         has_max_fan,
         max_fan_now,
@@ -275,7 +339,7 @@ pub fn build(
     // Couple the Windows power mode to the perf mode (opt-in). Next to the choice it
     // follows, and while on, a line says what Windows is actually set to.
     #[cfg(target_os = "windows")]
-    {
+    if live {
         perf_modes.append(&PredefinedMenuItem::separator())?;
         perf_modes.append(&CheckMenuItem::with_id(
             "toggle_power_mode",
@@ -299,8 +363,16 @@ pub fn build(
     if fan_rpms.last() != Some(&fan_max) {
         fan_rpms.push(fan_max);
     }
+    // The CLI and game rules can choose a set point between menu presets.
+    if let FanSpeed::Manual(rpm) = dstate.fan_speed {
+        if let Err(index) = fan_rpms.binary_search(&rpm) {
+            if (fan_min..=fan_max).contains(&rpm) {
+                fan_rpms.insert(index, rpm);
+            }
+        }
+    }
     let fan_speeds: Vec<CheckMenuItem> = [CheckMenuItem::with_id(
-        "fan_speeds:auto",
+        format!("{prefix}fan_speeds:auto"),
         "Auto",
         dstate.fan_speed != FanSpeed::Auto,
         dstate.fan_speed == FanSpeed::Auto,
@@ -308,7 +380,7 @@ pub fn build(
     )]
     .into_iter()
     .chain(fan_rpms.into_iter().map(|rpm| {
-        let event_id = format!("fan_speeds:{}", rpm);
+        let event_id = format!("{prefix}fan_speeds:{}", rpm);
         event_handlers.insert(
             event_id.clone(),
             DeviceState {
@@ -328,7 +400,7 @@ pub fn build(
     }))
     .collect();
     event_handlers.insert(
-        "fan_speeds:auto".to_string(),
+        format!("{prefix}fan_speeds:auto"),
         DeviceState {
             fan_speed: FanSpeed::Auto,
             ..*dstate
@@ -336,7 +408,11 @@ pub fn build(
     );
 
     menu.append(&Submenu::with_items(
-        "Fan",
+        if max_fan_now {
+            "Fan (Max fan speed is on)"
+        } else {
+            "Fan"
+        },
         true,
         &fan_speeds
             .iter()
@@ -351,21 +427,21 @@ pub fn build(
     if refresh_rates.len() > 1 {
         let leave_checked = dstate.display_refresh_hz.is_none();
         let mut items = vec![CheckMenuItem::with_id(
-            "refresh:none",
+            format!("{prefix}refresh:none"),
             "Leave as Windows has it",
             !leave_checked,
             leave_checked,
             None,
         )];
         event_handlers.insert(
-            "refresh:none".to_string(),
+            format!("{prefix}refresh:none"),
             DeviceState {
                 display_refresh_hz: None,
                 ..*dstate
             },
         );
         for hz in refresh_rates {
-            let id = format!("refresh:{hz}");
+            let id = format!("{prefix}refresh:{hz}");
             let checked = dstate.display_refresh_hz == Some(*hz);
             items.push(CheckMenuItem::with_id(
                 id.clone(),
@@ -396,7 +472,7 @@ pub fn build(
     // profile setting: it is firmware state that takes effect at the next start, so the
     // ids are handled in main.rs, which writes it, confirms it and offers a restart. Never
     // written at startup, by a profile or by a reset.
-    if let Some(panel) = panel {
+    if let Some(panel) = panel.filter(|_| live) {
         let items: Vec<CheckMenuItem> = PanelMode::ALL
             .into_iter()
             .map(|mode| {
@@ -425,7 +501,7 @@ pub fn build(
     // logo
     let modes = LogoMode::iter()
         .map(|mode| {
-            let event_id = format!("logo_mode:{:?}", mode);
+            let event_id = format!("{prefix}logo_mode:{:?}", mode);
             event_handlers.insert(
                 event_id.clone(),
                 DeviceState {
@@ -458,14 +534,14 @@ pub fn build(
 
     // Keep keyboard lit (the always-on keep-alive). In the Keyboard lighting submenu.
     let always_on_item = CheckMenuItem::with_id(
-        "lights_always_on",
-        "Keep keyboard lit",
+        format!("{prefix}lights_always_on"),
+        "Keep keyboard lit when idle",
         true,
         dstate.lights_mode.always_on == LightsAlwaysOn::Enable,
         None,
     );
     event_handlers.insert(
-        "lights_always_on".to_string(),
+        format!("{prefix}lights_always_on"),
         DeviceState {
             lights_mode: LightsMode {
                 always_on: match dstate.lights_mode.always_on {
@@ -481,15 +557,15 @@ pub fn build(
     // Brightness submenu: 0..100% in 10% steps, mapped onto the device's full
     // 0..255 range. The hardware Fn keys use a 16-step ladder that doesn't line
     // up with the 10% marks, so an external (Fn-key) value usually lands between
-    // our steps -- we highlight the *nearest* percent step so there's always
-    // exactly one check. The exact 0..255 value still shows in the tooltip.
+    // our steps. Check the nearest step but keep it clickable until it is
+    // exact, so a low nonzero Fn setting can still be switched off.
     let nearest_percent: u8 =
         crate::state::nearest_brightness_percent(dstate.lights_mode.keyboard_brightness);
 
     let brightness_modes: Vec<CheckMenuItem> = (0u8..=100)
         .step_by(10)
         .map(|percent| {
-            let event_id = format!("brightness:{}", percent);
+            let event_id = format!("{prefix}brightness:{}", percent);
             event_handlers.insert(
                 event_id.clone(),
                 DeviceState {
@@ -503,7 +579,7 @@ pub fn build(
             CheckMenuItem::with_id(
                 event_id,
                 format!("{}%", percent),
-                percent != nearest_percent,
+                percent_to_brightness(percent) != dstate.lights_mode.keyboard_brightness,
                 percent == nearest_percent,
                 None,
             )
@@ -511,7 +587,14 @@ pub fn build(
         .collect();
 
     let brightness_menu = Submenu::with_items(
-        label_for("Brightness", Optional::KeyboardBrightness),
+        label_for(
+            if dstate.lights_mode.keyboard_brightness == 0 {
+                "Brightness (off)"
+            } else {
+                "Brightness"
+            },
+            Optional::KeyboardBrightness,
+        ),
         !unsupported.contains(Optional::KeyboardBrightness),
         &brightness_modes
             .iter()
@@ -520,9 +603,8 @@ pub fn build(
     )?;
 
     // Keyboard lighting. A pick is stored and applied as intent. Effects are EC-animated and
-    // readable (0x0f82) but never reconciled. A custom color is a host-written frame that the
-    // EC does not keep, so the tray repaints it (see `ProgramState::paint_keyboard`); both work
-    // in Normal mode, so the Fn media keys keep working.
+    // readable (0x0f82) but never reconciled. Colors use a model-specific
+    // command or frame, both handled by ProgramState::paint_keyboard.
     let mut with_lighting = |id: String, lights_mode: LightsMode| {
         event_handlers.insert(
             id,
@@ -535,7 +617,7 @@ pub fn build(
     let current_color = dstate.lights_mode.keyboard_color;
     let mut kbd_items: Vec<Box<dyn IsMenuItem>> = Vec::new();
     for effect in KeyboardEffect::iter() {
-        let event_id = format!("kbd_effect:{:?}", effect);
+        let event_id = format!("{prefix}kbd_effect:{:?}", effect);
         with_lighting(
             event_id.clone(),
             LightsMode {
@@ -553,42 +635,88 @@ pub fn build(
             None,
         )));
     }
-    if custom_colors {
+    let mapped = keyboard::supports_custom_frame(pid);
+    if keyboard::supports_static(pid) {
         kbd_items.push(Box::new(PredefinedMenuItem::separator()));
-        let choices = keyboard_presets
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| {
-                p.color()
-                    .map(|c| (format!("kbd_color:{i}"), p.name.clone(), c))
-            })
-            .chain(std::iter::once((
-                "kbd_color:perf".to_string(),
-                "Follow performance mode".to_string(),
-                KeyboardColor::FollowPerfMode,
-            )));
-        for (event_id, label, color) in choices {
-            with_lighting(
-                event_id.clone(),
-                LightsMode {
-                    keyboard_color: Some(color),
-                    ..dstate.lights_mode
-                },
-            );
-            let checked = current_color == Some(color);
-            kbd_items.push(Box::new(CheckMenuItem::with_id(
-                event_id, label, !checked, checked, None,
-            )));
+        for (solid, title) in [(true, "Static color"), (false, "Row colors")] {
+            if !solid && !mapped {
+                continue;
+            }
+            let mut items = Vec::new();
+            let mut label = title.to_string();
+            for (i, preset) in keyboard_presets.iter().enumerate() {
+                let Some(color) = preset.color().filter(|c| c.is_solid() == solid) else {
+                    continue;
+                };
+                let id = format!("{prefix}kbd_color:{i}");
+                with_lighting(
+                    id.clone(),
+                    LightsMode {
+                        keyboard_color: Some(color),
+                        ..dstate.lights_mode
+                    },
+                );
+                let checked = current_color == Some(color);
+                let name = preset.name.replace('&', "&&");
+                if checked {
+                    label = format!("{title} ({name})");
+                }
+                items.push(CheckMenuItem::with_id(id, name, !checked, checked, None));
+            }
+            if solid && label == title {
+                if let Some(KeyboardColor::Rows(rows)) = current_color.filter(|c| c.is_solid()) {
+                    label = format!("{title} ({})", rows[0]);
+                }
+            }
+            let group = Submenu::new(label, true);
+            for item in &items {
+                group.append(item)?;
+            }
+            #[cfg(windows)]
+            if solid {
+                if !items.is_empty() {
+                    group.append(&PredefinedMenuItem::separator())?;
+                }
+                group.append(&MenuItem::with_id(
+                    format!("{prefix}{}", crate::color_picker::MENU_ID),
+                    "Choose a color… (keys show it approximately)",
+                    true,
+                    None,
+                ))?;
+            }
+            if !items.is_empty() || (cfg!(windows) && solid) {
+                kbd_items.push(Box::new(group));
+            }
         }
+        let id = format!("{prefix}kbd_color:perf");
+        let checked = current_color == Some(KeyboardColor::FollowPerfMode);
+        with_lighting(
+            id.clone(),
+            LightsMode {
+                keyboard_color: Some(KeyboardColor::FollowPerfMode),
+                ..dstate.lights_mode
+            },
+        );
+        kbd_items.push(Box::new(CheckMenuItem::with_id(
+            id,
+            "Follow performance mode",
+            !checked,
+            checked,
+            None,
+        )));
     }
     kbd_items.push(Box::new(PredefinedMenuItem::separator()));
     kbd_items.push(Box::new(brightness_menu));
     kbd_items.push(Box::new(PredefinedMenuItem::separator()));
-    if custom_colors {
+    if mapped && live {
         kbd_items.push(Box::new(CheckMenuItem::with_id(
             "toggle_battery_bar",
-            "Battery bar",
-            true,
+            if current_color.is_some() {
+                "Battery level on number keys"
+            } else {
+                "Battery bar (choose a color first)"
+            },
+            current_color.is_some() || battery_bar,
             battery_bar,
             None,
         )));
@@ -617,14 +745,14 @@ pub fn build(
             (
                 BatteryCare::from_percent(*p).expect("preset percents are in range"),
                 format!("{p}%"),
-                format!("battery_care_{p}"),
+                format!("{prefix}battery_care_{p}"),
             )
         })
         .collect();
     battery_care_options.push((
         BatteryCare::DISABLE,
         "Off (100%)".to_string(),
-        "battery_care_disable".to_string(),
+        format!("{prefix}battery_care_disable"),
     ));
 
     // If the active limit isn't one of the presets (set via CLI or hand-edited config),
@@ -638,7 +766,7 @@ pub fn build(
         battery_care_options.push((
             dstate.battery_care,
             format!("{pct}% (custom)"),
-            format!("battery_care_{pct}"),
+            format!("{prefix}battery_care_{pct}"),
         ));
         battery_care_options.sort_by_key(|(mode, _, _)| mode.to_percent());
     }
@@ -667,6 +795,13 @@ pub fn build(
             .collect::<Vec<_>>(),
     )?)?;
 
+    // Everything below here is global. Keep live actions out of a saved-only edit.
+    if !live {
+        menu.append(&PredefinedMenuItem::separator())?;
+        menu.append(&PredefinedMenuItem::quit(None))?;
+        return Ok((menu, event_handlers));
+    }
+
     // Game rules: a check mark per app rule, and the way to edit them by hand. The ids are
     // handled in main.rs (see rules.rs), not through `event_handlers`: a rule is config, not
     // a device state.
@@ -694,13 +829,13 @@ pub fn build(
     game_rules.append(&PredefinedMenuItem::separator())?;
     game_rules.append(&MenuItem::with_id(
         crate::rules_window::OPEN_ID,
-        "Rules window\u{2026}",
+        "Manage rules…",
         true,
         None,
     ))?;
     game_rules.append(&MenuItem::with_id(
         crate::rules::EDIT_ID,
-        "Edit rules\u{2026}",
+        "Edit config and view guide…",
         true,
         None,
     ))?;
@@ -735,21 +870,26 @@ pub fn build(
 
     // gpu task killer
     menu.append(&PredefinedMenuItem::separator())?;
-    let terminate_item = MenuItem::with_id(
-        "dgpu_terminate_proc",
-        "Close apps using the GPU",
-        true,
-        None,
-    );
-    menu.append(&terminate_item)?;
     menu.append(&MenuItem::with_id(
         "dgpu_sleep_check",
         "What's keeping the GPU awake?",
         true,
         None,
     ))?;
+    menu.append(&MenuItem::with_id(
+        "dgpu_terminate_proc",
+        "Force close GPU apps…",
+        true,
+        None,
+    ))?;
     // footer
     menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&MenuItem::with_id(
+        crate::diagnostics::SAVE,
+        "Save diagnostic report…",
+        true,
+        None,
+    ))?;
     menu.append(&PredefinedMenuItem::about(None, Some(about())))?;
     menu.append(&PredefinedMenuItem::quit(None))?;
 

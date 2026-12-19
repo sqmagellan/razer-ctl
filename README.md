@@ -22,17 +22,23 @@ history and measurements; `README.upstream.md` covers the original project.
   boost, plus Max fan speed).
 - **Fan**: Auto, or Manual at a set RPM within the model's range (2000–5000 on the 2023 Blade 16;
   see Quirks for Custom). Only Auto can stop the fans.
-- **Keyboard lighting**: the EC's effects (Off, Spectrum, Wave, Breathing) or a custom color: config
-  presets, one color or one per row, or "Follow performance mode" (matches the tray icon). Optional
-  **Battery bar**: keys 1–0 show the charge in tens, cyan while charging. Brightness 0–100%. Fn keys
-  keep working. Custom colors are mapped for `0x029F` only.
-- **Keep keyboard lit**: stops the idle fade.
+- **Keyboard lighting** offers Off, Spectrum, Wave and Breathing. For steady light, choose
+  **Keyboard lighting → Static color** and pick a preset or **Choose a color…**. The tray saves
+  the color in the current power profile. If the keyboard is dark, check **Brightness**.
+  **Follow performance mode** matches the tray icon. See [Static keyboard lighting](#static-keyboard-lighting)
+  for model support.
+- **Keep keyboard lit when idle** prevents the idle fade. It works separately from the color.
 - **Logo lighting**: off, static or breathing.
 - **Charge limit**: 50–100% (100 = off).
-- **Plugged-in and battery profiles**: each keeps its own settings and switches on plug or unplug.
-  The top of the menu names the one you're changing. On first run the tray reads the laptop into
-  the current profile and writes nothing; the other profile is read the first time the laptop runs
-  on that source.
+- **Plugged-in and battery profiles** switch automatically when you plug in or unplug.
+  To plan ahead, choose **Edit battery profile** or **Edit plugged-in profile** at the top of the
+  menu. Each choice saves immediately and takes effect when you switch to that power source.
+  **Done editing** returns to the active profile. Left-click and the hotkey always control the
+  active profile.
+  On first use the tray reads the laptop's current settings. If the other profile hasn't been
+  used yet, the menu offers **Set up**. Your first change copies the remaining settings from
+  the active profile. Just looking leaves the other profile untouched, so the tray can still
+  learn its settings when you first switch power sources.
 - **Screen refresh rate** per profile. Default: "Leave as Windows has it".
 - **Panel mode** (Blade 16 2023, dual-mode panel): 3840x2400 at 120 Hz or 1920x1200 at 240 Hz, after
   a restart. `razer-cli auto panel [set uhd|fhd]`.
@@ -46,9 +52,9 @@ history and measurements; `README.upstream.md` covers the original project.
 - **Game rules ("Actions")**: settings that apply while a named app runs. A rule can match several
   executables, carry a `priority`, be disabled, or require AC (`require_ac`). It changes only the
   fields it sets, never the saved profile. Edits apply within a few seconds. The **Game rules** menu
-  turns each rule on or off and marks the one running. **Rules window…** adds, edits and deletes
-  rules in a standard Windows dialog; settings it doesn't show are kept. **Edit rules…** opens the
-  config in Notepad beside `game-rules-help.txt`, a guide to every rule setting. On AC,
+  turns each rule on or off and marks the one running. **Manage rules…** adds, edits and deletes
+  rules in a standard Windows dialog. It preserves settings it doesn't show.
+  **Edit config and view guide…** opens the config in Notepad beside `game-rules-help.txt`, a guide to every rule setting. On AC,
   `cpu_max_mhz` (800 or more) caps the CPU speed through the active Windows power plan. The old
   values come back when the rule ends or the tray quits, or at the next start after a crash; a
   setting changed meanwhile to another value is kept.
@@ -59,8 +65,12 @@ history and measurements; `README.upstream.md` covers the original project.
   the tray never stops it.
 - **Temperatures** in the tooltip. The CPU figure is the EC's sensor near the CPU (`0x0d85`), not the
   die. The GPU figure comes from Windows, as in Task Manager. `nvidia-smi` runs only for GPU watts,
-  and for the temperature where Windows doesn't report it.
-- **Close apps using the GPU**: ends dGPU processes, skipping system ones.
+  and for the temperature where Windows doesn't report it. Optional GPU polling pauses after
+  one minute without input, when Windows locks or when the display turns off. The fan guard
+  still gets the temperatures it needs. Readings may take a moment to return after you wake
+  the laptop.
+- **Force close GPU apps…** lists eligible NVIDIA compute apps and asks before closing them.
+  Save your work first. Select **No** to leave them running.
 - **What's keeping the GPU awake?**: lists the apps with dedicated memory on the NVIDIA GPU,
   without waking it. `razer-tray --gpu-report <file>` writes the same report.
 - **Start with Windows**: an `HKCU\…\Run` entry.
@@ -72,9 +82,11 @@ history and measurements; `README.upstream.md` covers the original project.
   temperatures. `charger`, `charger_watts` and `charger_code` are the power source;
   `charger_recommended_watts` is the charger the laptop asks for, and `auto info` says when they
   differ.
-- **Model reports**: `razer-cli probe --out probe.json` reads every setting and saves the EC's
-  answers, to attach to a device-support issue. It only reads. `probe --writes` (tray closed) also
-  tests each write, then restores and checks the settings.
+- **Save diagnostic report…** lets you choose where to save a JSON file for a support issue.
+  The tray only reads the device. The file includes your model, USB product ID, the selected
+  device profile, queries, replies and any errors. Review it before sharing. Nothing is uploaded.
+  The CLI equivalent is `razer-cli probe --out probe.json`. The separate `probe --writes` option
+  (tray closed) also tests each write, then restores and checks the settings.
 
 CLI exit codes:
 
@@ -89,6 +101,34 @@ CLI exit codes:
 
 Config: `%APPDATA%\razer-tray\config\default-config.toml`. Log:
 `%LOCALAPPDATA%\razer-tray\razer-tray.log` (1 MiB, three older files kept).
+
+## Static keyboard lighting
+
+Right-click the tray icon to open the menu. Left-click cycles performance modes.
+**Static color** and **Follow performance mode** are available on these models.
+
+| Model | USB PID | Color support |
+|---|---|---|
+| Blade 15 Advanced (2019), Mercury and Late 2019 | `0x023A`, `0x0245`, `0x024B` | Single color, experimental. Tested in simulation only. |
+| Blade 16 (2023) | `0x029F` | Single color, row colors and a battery level on the number keys |
+
+On the Blade 16, **Battery level on number keys** lights keys 1–0 in 10% increments and
+turns them cyan while charging. Turn it off for a uniform color.
+
+The keys show an approximation of the color you pick. The RGB value goes to the keyboard
+unchanged and the LEDs have no gamma or white-balance correction, so mixed colors drift:
+white looks cooler and orange more yellow than on screen. Pure red, green and blue match best.
+
+To try a steady blue from a terminal, run `razer-cli auto kbd-lighting static 0050ff`.
+The existing `color` command accepts the same six-digit RGB value. To return to an effect,
+run `razer-cli auto kbd-lighting effect spectrum`. The CLI leaves your tray profiles alone.
+`auto json` reports the stored effect and cannot read back the displayed RGB.
+
+On the Mid 2019 Blade (`0x0245`), the tray and CLI check whether switching to a static color
+changed the live brightness. If it changed, they restore the previous level and verify it.
+The displayed color and brightness behavior on 2019 hardware still need confirmation.
+If the lighting looks wrong or the menu is missing, a **Save diagnostic report…** file
+and a description of what you saw would help with [issue #17](../../issues/17).
 
 ## Device support
 
@@ -153,7 +193,7 @@ GitHub Actions builds every release binary from a tag. None is uploaded by hand.
 
 [`CHANGELOG.md`](CHANGELOG.md) has the measurements.
 
-- **A custom color is a frame the tray repaints.** The EC's static effect ignores its color and shows
+- **On the Blade 16 (2023)** the built-in static effect ignores its color and shows
   Razer green, so the tray writes the rows itself (`0x030b`, then `0x030a [5, 0]`). The EC doesn't
   keep the frame, so the tray repaints after a wake and after the idle fade. Effect speed is fixed.
 - **Keep keyboard lit is a keep-alive.** The only firmware switch (driver mode, `0x0004`) kills the
@@ -171,8 +211,8 @@ GitHub Actions builds every release binary from a tag. None is uploaded by hand.
   5000.
 - **Undo changes made by Synapse is last-writer-wins.** It beats occasional changes, not a tool that
   writes constantly.
-- **Close apps using the GPU is conservative.** It skips session-critical processes and anything
-  nvidia-smi can't name.
+- **Force close GPU apps…** skips protected processes and apps whose names cannot be confirmed.
+  The CLI `taskkill` command runs without a confirmation dialog.
 - **Device-loss recovery isn't tested on hardware.** Windows won't disable the internal keyboard
   that carries the control interface.
 - **A config that doesn't parse is kept and not applied.** The tray saves a timestamped copy

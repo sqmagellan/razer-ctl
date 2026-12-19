@@ -648,11 +648,16 @@ impl DeviceState {
         if after.lights_mode.always_on != before.lights_mode.always_on {
             out.lights_mode.always_on = after.lights_mode.always_on;
         }
-        if after.lights_mode.keyboard_effect != before.lights_mode.keyboard_effect {
-            out.lights_mode.keyboard_effect = after.lights_mode.keyboard_effect;
-        }
-        if after.lights_mode.keyboard_color != before.lights_mode.keyboard_color {
+        // An effect and a color are mutually exclusive menu choices. A rule
+        // may already have hidden the saved color, or a color may have left
+        // a different effect underneath it. Save the visible choice together.
+        if after.lights_mode.keyboard_color != before.lights_mode.keyboard_color
+            || after.lights_mode.keyboard_effect != before.lights_mode.keyboard_effect
+        {
             out.lights_mode.keyboard_color = after.lights_mode.keyboard_color;
+            if after.lights_mode.keyboard_color.is_none() {
+                out.lights_mode.keyboard_effect = after.lights_mode.keyboard_effect;
+            }
         }
         if after.display_refresh_hz != before.display_refresh_hz {
             out.display_refresh_hz = after.display_refresh_hz;
@@ -2008,6 +2013,23 @@ mod tests {
         );
         assert_eq!(out.perf_mode, base.perf_mode);
         assert_eq!(out.fan_speed, base.fan_speed);
+    }
+
+    #[test]
+    fn choosing_an_effect_during_a_rule_replaces_the_saved_color() {
+        let mut base = DeviceState::default();
+        base.lights_mode.keyboard_color = Some(KeyboardColor::FollowPerfMode);
+        let mut rule = base;
+        rule.lights_mode.keyboard_color = None;
+        rule.lights_mode.keyboard_effect = Some(KeyboardEffect::Spectrum);
+        let mut pick = rule;
+        pick.lights_mode.keyboard_effect = Some(KeyboardEffect::Wave);
+        assert_eq!(DeviceState::carry_changes(base, rule, pick), pick);
+        // A color pick must not import the rule's hidden effect.
+        pick.lights_mode.keyboard_color = base.lights_mode.keyboard_color;
+        assert_eq!(DeviceState::carry_changes(base, rule, pick), base);
+        // Switching back to the effect under a rule's color still counts as a pick.
+        assert_eq!(DeviceState::carry_changes(base, pick, rule), rule);
     }
 
     #[test]

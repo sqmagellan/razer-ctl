@@ -7,7 +7,7 @@
 //! the stored `0x0f02` effect -- so whoever sets a color must paint it again after a wake.
 //!
 //! Everything here is pure: [`render`] turns a color choice plus live status into a
-//! [`Frame`], and `command::set_keyboard_frame` writes one.
+//! [`Frame`]. [`crate::command::set_keyboard_color`] selects the model-specific write.
 
 use crate::state::PerfMode;
 use anyhow::{bail, Result};
@@ -29,6 +29,15 @@ pub const DIGIT_COLS: std::ops::RangeInclusive<usize> = 2..=11;
 /// Blades, but on a different matrix the battery bar would land on the wrong keys.
 pub fn supports_custom_frame(pid: u16) -> bool {
     pid == 0x029F
+}
+
+/// The Blade 15 Advanced (2019, Mercury and Late 2019) has a single-command
+/// static effect. OpenRazer's razerkbd_driver.{h,c} lists these PIDs for the
+/// standard matrix command. No row layout or driver-mode switch is implied.
+/// On the mapped Blade 16 we use a frame instead, since its static effect
+/// ignores the requested RGB. See issue #17.
+pub fn supports_static(pid: u16) -> bool {
+    supports_custom_frame(pid) || matches!(pid, 0x023a | 0x0245 | 0x024b)
 }
 
 /// One LED color. Written and read as `"#rrggbb"`.
@@ -59,7 +68,8 @@ impl FromStr for Rgb {
 
     /// `#rrggbb` or `rrggbb`, case-insensitive.
     fn from_str(s: &str) -> Result<Self> {
-        let hex = s.trim().trim_start_matches('#');
+        let s = s.trim();
+        let hex = s.strip_prefix('#').unwrap_or(s);
         if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
             bail!("{s:?} is not a color; expected #rrggbb");
         }
@@ -98,6 +108,15 @@ pub enum KeyboardColor {
 }
 
 impl KeyboardColor {
+    /// A mode color is uniform too. Six equal rows are how existing profiles
+    /// store a solid preset, so no config migration is needed.
+    pub fn is_solid(self) -> bool {
+        match self {
+            Self::Rows(rows) => rows.iter().all(|c| *c == rows[0]),
+            Self::FollowPerfMode => true,
+        }
+    }
+
     pub fn solid(c: Rgb) -> Self {
         KeyboardColor::Rows([c; ROWS])
     }
@@ -231,7 +250,7 @@ mod tests {
         );
         assert_eq!("FF0080".parse::<Rgb>().unwrap(), Rgb::new(0xff, 0x00, 0x80));
         assert_eq!(Rgb::new(0x0a, 0xb0, 0xff).to_string(), "#0ab0ff");
-        for bad in ["", "#fff", "#12345g", "red", "#1234567"] {
+        for bad in ["", "#fff", "#12345g", "red", "#1234567", "##abcdef"] {
             assert!(bad.parse::<Rgb>().is_err(), "{bad:?} parsed");
         }
     }

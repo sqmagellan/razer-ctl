@@ -10,7 +10,7 @@ use librazer::command;
 use librazer::cpu_cap::{self, CpuCap};
 use librazer::device;
 use librazer::guard::{self, FanGuard, FanGuardChange, FanGuardLimits, GuardReading, Observation};
-use librazer::keyboard::{Frame, KeyboardPreset};
+use librazer::keyboard::{self, Frame, KeyboardPreset};
 use librazer::panel::PanelMode;
 use librazer::types::{BatteryCare, PowerSource};
 use librazer::unsupported::{Optional, Unsupported};
@@ -230,7 +230,7 @@ pub struct ProgramState {
     pub fan_rpm_range: (u16, u16),
     /// This laptop's USB PID, for the fan floors measured per perf mode
     /// (`librazer::unsupported::MANUAL_FLOOR_BY_PERF`); set by `main` once the device is
-    /// known, like `custom_colors`. 0 matches no row.
+    /// known. 0 matches no row.
     pub pid: u16,
     /// The last device exchange failed; the event loop retries [`Self::sync`] with backoff
     /// instead of blocking inside the loop.
@@ -249,9 +249,6 @@ pub struct ProgramState {
     pub warning: Option<String>,
     /// Refresh rates the display offers at its current resolution; empty hides the menu.
     pub refresh_rates: Vec<u32>,
-    /// This model's keyboard geometry is mapped (`keyboard::supports_custom_frame`); set by
-    /// `main` once the device is known. Off, the color menu is hidden and nothing is painted.
-    pub custom_colors: bool,
     /// Settings this laptop turned out not to have: their menus are disabled and the
     /// tooltip leaves them out. See `librazer::unsupported`.
     pub unsupported: Unsupported,
@@ -262,6 +259,8 @@ pub struct ProgramState {
     /// The last frame written to the keyboard, so an unchanged frame is not re-sent. `None`
     /// forces the next paint. Frames cannot be read back, so this is the only record.
     painted: Option<Frame>,
+    /// A definitive rejection should not stall the UI on every input poll.
+    rejected_color: Option<keyboard::KeyboardColor>,
     config_file: ConfigFile,
     /// Hold the perf mode to Balanced on a USB-C charger (config `weak_charger_guard`).
     pub weak_charger_guard: bool,
@@ -298,6 +297,8 @@ pub struct ProgramState {
     /// The state the menu was last built from. Its handlers are this state with one field
     /// changed, so it is what [`Self::update`] compares a pick with.
     menu_base: DeviceState,
+    /// Explicit source so a power transition cannot silently redirect an edit.
+    pub edit_profile: Option<bool>,
     /// The disabled lines at the top of the menu that say what a guard holds.
     guard_notes: Vec<String>,
     /// The menu was built with the USB-C labels ("Performance (Balanced on USB-C)").
@@ -385,11 +386,13 @@ impl ProgramState {
                 match_power_mode: config.match_windows_power_mode,
                 windows_power_mode: None,
                 refresh_rates: &[],
-                custom_colors: false,
                 unsupported: Unsupported::default(),
                 keyboard_presets: &config.keyboard_presets,
                 battery_bar: config.keyboard_battery_bar,
                 ac_power,
+                edit_profile: None,
+                can_edit: false,
+                other_unset: false,
                 rules: &config.app_profiles,
                 running_rule: None,
                 guard_notes: &[],
@@ -432,11 +435,11 @@ impl ProgramState {
             cycle_perf_hotkey: config.cycle_perf_hotkey,
             warning: None,
             refresh_rates: Vec::new(),
-            custom_colors: false,
             unsupported: Unsupported::default(),
             keyboard_presets: config.keyboard_presets,
             battery_bar: config.keyboard_battery_bar,
             painted: None,
+            rejected_color: None,
             config_file,
             weak_charger_guard: config.weak_charger_guard,
             charger: None,
@@ -454,6 +457,7 @@ impl ProgramState {
             fan_guard_next: None,
             panel: None,
             menu_base: device_state,
+            edit_profile: None,
             guard_notes: Vec::new(),
             menu_usb_c: false,
             notice_key: None,
@@ -481,11 +485,13 @@ impl ProgramState {
                 None
             },
             refresh_rates: &self.refresh_rates,
-            custom_colors: self.custom_colors,
             unsupported: self.unsupported,
             keyboard_presets: &self.keyboard_presets,
             battery_bar: self.battery_bar,
             ac_power: self.ac_power,
+            edit_profile: self.edit_profile,
+            can_edit: self.can_edit_other(),
+            other_unset: self.unset.on(!self.ac_power),
             rules: &self.app_profiles,
             running_rule: self.action.map(|a| a.rule),
             guard_notes: &self.guard_notes,
@@ -498,7 +504,10 @@ impl ProgramState {
     /// The one place the menu is rebuilt, so a new option can't be forgotten at one of
     /// several call sites.
     pub fn rebuild_menu(&mut self, tray_icon: Option<&tray_icon::TrayIcon>) {
-        let base = self.menu_state();
+        if !self.can_edit_other() || self.edit_profile == Some(self.ac_power) {
+            self.edit_profile = None;
+        }
+        let base = self.edit_base();
         // The lines and labels count as shown only once a menu with them is built, so a
         // failed build is tried again on the next tick.
         let lines = self.guard_lines();
@@ -523,6 +532,7 @@ impl ProgramState {
             }
             Err(e) => {
                 self.guard_notes = old_notes;
+                self.menu_dirty = true;
                 log::warn!("menu rebuild failed: {e:?}");
             }
         }
@@ -540,6 +550,60 @@ impl ProgramState {
             self.unsupported = now;
             self.rebuild_menu(tray_icon);
         }
+    }
+
+    fn can_edit_other(&self) -> bool {
+        self.power_known && self.mode().writes_config()
+    }
+
+    fn edit_base(&self) -> DeviceState {
+        match self.edit_profile {
+            None => self.menu_state(),
+            // First run: the user explicitly chose to start from the other
+            // saved profile. Just opening the editor leaves adoption intact.
+            Some(ac) if self.unset.on(ac) => self.saved_profile(),
+            Some(true) => self.ac_state,
+            Some(false) => self.battery_state,
+        }
+    }
+
+    pub fn select_editor(&mut self, id: &str, tray: Option<&tray_icon::TrayIcon>) -> bool {
+        let target = match id {
+            menu::EDIT_AC => Some(true),
+            menu::EDIT_BATTERY => Some(false),
+            menu::DONE => None,
+            _ => return false,
+        };
+        self.edit_profile = target;
+        self.rebuild_menu(tray);
+        true
+    }
+
+    /// Commit only the inactive profile, with no device, OS, game or guard
+    /// side effects. Publish the new state only after the atomic save succeeds.
+    fn save_inactive(&mut self, ac: bool, picked: DeviceState) -> Result<()> {
+        anyhow::ensure!(
+            self.can_edit_other() && ac != self.ac_power && self.edit_profile == Some(ac),
+            "Power source changed. Reopen the profile."
+        );
+        let picked = DeviceState::carry_changes(self.edit_base(), self.menu_base, picked)
+            .normalized(self.fan_rpm_range);
+        let mut snapshot = self.config_snapshot();
+        if ac {
+            snapshot.ac_state = picked;
+            snapshot.ac_state_unset = false;
+        } else {
+            snapshot.battery_state = picked;
+            snapshot.battery_state_unset = false;
+        }
+        self.config_file.store(&snapshot)?;
+        self.unset.clear(ac);
+        if ac {
+            self.ac_state = picked;
+        } else {
+            self.battery_state = picked;
+        }
+        Ok(())
     }
 
     /// The saved profile for the current power source.
@@ -710,6 +774,9 @@ impl ProgramState {
     /// The disabled menu lines for the guards in force.
     fn guard_lines(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if self.rejected_color.is_some() {
+            out.push("Keyboard color rejected. Try a different color or effect.".into());
+        }
         let intent = self.intent();
         if guard::weak_charger_perf(intent.perf_mode).is_some() {
             let perf = perf_name(intent.perf_mode);
@@ -1057,7 +1124,7 @@ impl ProgramState {
 
     /// Whether the fan guard watches now: on, the config applied, and the intent (as the
     /// charger allows it) holding a manual set point it could raise.
-    fn fan_guard_watches(&self) -> bool {
+    pub fn fan_guard_watches(&self) -> bool {
         self.fan_guard_on
             && self.mode().writes_config()
             && guard::fan_guard_applies(&self.charger_guarded(self.intent()), self.fan_rpm_range)
@@ -1450,7 +1517,7 @@ impl ProgramState {
         self.rebuild_menu(Some(tray_icon));
     }
 
-    /// "Edit rules...": write the guide beside the config and open both in Notepad, the
+    /// "Edit config and view guide...": write the guide beside the config and open both in Notepad, the
     /// config last so it is in front. The tray picks up a saved edit by itself.
     pub fn open_rules_editor(&mut self) {
         if !self.config_file.exists() {
@@ -1476,7 +1543,18 @@ impl ProgramState {
         }
     }
 
+    #[cfg(windows)]
+    pub fn menu_base(&self) -> DeviceState {
+        self.menu_base
+    }
+
     pub fn handle_event(&self, event_id: &str) -> Option<DeviceState> {
+        // A menu rebuild can fail, leaving the previous handlers installed.
+        if !event_id.starts_with(menu::edit_prefix(self.edit_profile))
+            || (self.edit_profile.is_none() && event_id.starts_with("saved-"))
+        {
+            return None;
+        }
         self.event_handlers.get(event_id).copied()
     }
 
@@ -1484,9 +1562,10 @@ impl ProgramState {
     /// guard holds the device at). `normalized` in `update` clears max fan when the cycle
     /// leaves Custom, which the plain struct update did not.
     pub fn get_next_perf_mode(&self) -> DeviceState {
+        let live = self.menu_state();
         DeviceState {
-            perf_mode: crate::state::next_perf_mode(self.menu_base.perf_mode),
-            ..self.menu_base
+            perf_mode: crate::state::next_perf_mode(live.perf_mode),
+            ..live
         }
     }
 
@@ -1814,7 +1893,21 @@ impl ProgramState {
         // user changed. See `DeviceState::carry_changes`. Taken before the reload below,
         // which rebuilds the menu. While a guard holds the device, the menu shows the
         // user's choice, not the held state, so a pick carries nothing a guard put there.
-        let before = self.menu_base;
+        if let (Pick::Menu, Some(ac)) = (pick, self.edit_profile) {
+            if let Err(e) = self.save_inactive(ac, picked) {
+                log::warn!("inactive profile save failed: {e:#}");
+                crate::platform::notify(
+                    "Profile not saved. Check your settings file and try again.",
+                );
+            }
+            self.rebuild_menu(Some(tray_icon));
+            return Ok(());
+        }
+        let before = if pick == Pick::Cycle {
+            self.menu_state()
+        } else {
+            self.menu_base
+        };
         // Adopt a hand edit first, so the pick lands on top of it instead of the save
         // that follows either overwriting the edit or discarding the pick.
         self.reload_config_if_changed(tray_icon);
@@ -1878,7 +1971,13 @@ impl ProgramState {
 
     /// A custom color is set and this model can show it.
     pub fn has_custom_color(&self) -> bool {
-        self.custom_colors && self.device_state.lights_mode.keyboard_color.is_some()
+        self.device_state
+            .lights_mode
+            .keyboard_color
+            .is_some_and(|color| {
+                keyboard::supports_custom_frame(self.pid)
+                    || (keyboard::supports_static(self.pid) && color.is_solid())
+            })
     }
 
     /// Show the custom keyboard color, if one is set: rendered from intent, with the battery
@@ -1886,10 +1985,26 @@ impl ProgramState {
     /// write lights the backlight back up; `force` is for when the EC may have dropped it
     /// (after an apply, a wake, or a device reopen). Failures are logged: it's cosmetic.
     pub fn paint_keyboard(&mut self, device: &device::Device, force: bool) {
-        if !self.custom_colors {
+        let was_rejected = self.rejected_color.is_some();
+        self.paint_keyboard_now(device, force);
+        // The menu carries the rejected-color line; not every caller rebuilds it.
+        if self.rejected_color.is_some() != was_rejected {
+            self.menu_dirty = true;
+        }
+    }
+
+    fn paint_keyboard_now(&mut self, device: &device::Device, force: bool) {
+        if !self.has_custom_color() {
+            self.painted = None;
+            self.rejected_color = None;
             return;
         }
-        let battery = if self.battery_bar {
+        let color = self.device_state.lights_mode.keyboard_color;
+        if self.rejected_color == color {
+            return;
+        }
+        self.rejected_color = None;
+        let battery = if self.battery_bar && keyboard::supports_custom_frame(self.pid) {
             crate::platform::battery_level()
         } else {
             None
@@ -1907,11 +2022,17 @@ impl ProgramState {
         if !force && self.painted == Some(frame) {
             return;
         }
-        match command::set_keyboard_frame(device, &frame) {
+        match command::set_keyboard_color(device, device.info().pid, &frame) {
             Ok(()) => self.painted = Some(frame),
             Err(e) => {
                 log::warn!("keyboard color: {e:?}");
                 self.painted = None;
+                if !librazer::error::is_retryable(&e) {
+                    self.rejected_color = color;
+                    crate::platform::notify(
+                        "The keyboard rejected this color. Try a different color or effect.",
+                    );
+                }
             }
         }
     }
@@ -2037,6 +2158,31 @@ mod tests {
             std::time::Instant::now(),
         ));
         state
+    }
+
+    #[test]
+    fn keyboard_menu_only_offers_mapped_colors_and_keeps_other_settings() {
+        let base = DeviceState {
+            fan_speed: FanSpeed::Manual(3700),
+            ..Default::default()
+        };
+        let mut state = test_state(base);
+        for pid in [0x023a, 0x0245, 0x024b, 0x029f, 0x0246] {
+            state.pid = pid;
+            state.rebuild_menu(None);
+            assert!(state.handle_event("fan_speeds:3700").is_some());
+            assert_eq!(state.handle_event("kbd_color:5").is_some(), pid == 0x029f);
+            let white = state.handle_event("kbd_color:0");
+            assert_eq!(white.is_some(), pid != 0x0246);
+            if let Some(picked) = white {
+                let mut expected = base;
+                expected.lights_mode.keyboard_color = keyboard::default_presets()[0].color();
+                assert_eq!(picked, expected);
+                state.device_state = picked;
+                assert!(state.has_custom_color());
+                state.device_state = base;
+            }
+        }
     }
 
     /// The EC's CPU-side temperature shows when it was read and the byte was believable.
@@ -2182,6 +2328,115 @@ mod tests {
             fan_speed: FanSpeed::Manual(3000),
             ..DeviceState::default()
         }
+    }
+
+    #[test]
+    fn editing_the_inactive_profile_does_not_change_the_live_session() {
+        let mut state = guarded_state("other-profile", reading(PerfMode::Silent));
+        let rule = AppProfile {
+            process: "game.exe".into(),
+            perf_mode: Some(PerfMode::Balanced),
+            ..Default::default()
+        };
+        state.app_profiles = vec![rule.clone()];
+        state.action = Some(ActionSession::start(
+            0,
+            &rule,
+            &state.saved_profile(),
+            RANGE,
+        ));
+        state.pid = 0x029f;
+        state.refresh_rates = vec![60, 120];
+        let live = state.target();
+        let device = state.device_state;
+        let ac = state.ac_state;
+        assert!(state.select_editor(menu::EDIT_BATTERY, None));
+        assert_eq!(state.menu_base, state.battery_state);
+        assert!(state
+            .event_handlers
+            .keys()
+            .all(|id| id.starts_with("saved-battery:")));
+        assert!(state.handle_event("Silent").is_none());
+        assert_eq!(state.get_next_perf_mode().perf_mode, PerfMode::Performance);
+        for id in [
+            "saved-battery:Silent",
+            "saved-battery:kbd_color:3",
+            "saved-battery:brightness:60",
+            "saved-battery:battery_care_75",
+        ] {
+            let picked = state.handle_event(id).unwrap();
+            state.save_inactive(false, picked).unwrap();
+            state.rebuild_menu(None);
+        }
+        let disk = on_disk(state.config_file.path());
+        assert_eq!(disk.battery_state, state.battery_state);
+        assert_eq!(disk.battery_state.perf_mode, PerfMode::Silent);
+        assert_eq!(disk.battery_state.battery_care.to_percent(), 75);
+        assert_eq!(
+            disk.battery_state.lights_mode.keyboard_color,
+            keyboard::default_presets()[3].color()
+        );
+        assert_eq!(disk.battery_state.lights_mode.keyboard_brightness, 153);
+        assert_eq!(state.target(), live);
+        assert_eq!(state.device_state, device);
+        assert_eq!(disk.ac_state, ac);
+        assert_eq!(state.ac_state, ac);
+        state.select_editor(menu::DONE, None);
+        assert!(state.handle_event("saved-battery:Silent").is_none());
+        assert_eq!(state.menu_base, live);
+    }
+
+    #[test]
+    fn power_switch_and_hand_edit_cannot_redirect_or_overwrite_a_saved_only_pick() {
+        let mut state = guarded_state("other-race", reading(PerfMode::Silent));
+        state.ac_power = false;
+        state.select_editor(menu::EDIT_AC, None);
+        let pick = state.handle_event("saved-ac:Balanced").unwrap();
+        let ac = state.ac_state;
+        let path = state.config_file.path().to_owned();
+        std::fs::write(&path, "enforce = true").unwrap();
+        assert!(state.save_inactive(true, pick).is_err());
+        assert_eq!(state.ac_state, ac);
+        assert!(on_disk(&path).enforce);
+        state.ac_power = true;
+        state.rebuild_menu(None);
+        assert_eq!(state.edit_profile, None);
+        assert!(state.handle_event("saved-ac:Balanced").is_none());
+        assert!(state.save_inactive(true, pick).is_err());
+        state.power_known = false;
+        state.select_editor(menu::EDIT_BATTERY, None);
+        assert_eq!(state.edit_profile, None);
+    }
+
+    #[test]
+    fn unset_profile_is_only_created_on_a_deliberate_edit() {
+        let mut state = guarded_state("other-unset", reading(PerfMode::Balanced));
+        state.unset.battery = true;
+        state.persist().unwrap();
+        state.select_editor(menu::EDIT_BATTERY, None);
+        assert_eq!(state.menu_base, state.ac_state);
+        state.select_editor(menu::DONE, None);
+        assert!(on_disk(state.config_file.path()).unset().battery);
+        state.select_editor(menu::EDIT_BATTERY, None);
+        state
+            .save_inactive(false, state.handle_event("saved-battery:Silent").unwrap())
+            .unwrap();
+        let saved = on_disk(state.config_file.path());
+        assert!(!saved.unset().battery);
+        assert_eq!(saved.battery_state, reading(PerfMode::Silent));
+        state.ac_power = false;
+        state.rebuild_menu(None);
+        assert_eq!(state.target(), saved.battery_state);
+        assert_eq!(state.edit_profile, None);
+        state.select_editor(menu::EDIT_AC, None);
+        state
+            .save_inactive(true, state.handle_event("saved-ac:Performance").unwrap())
+            .unwrap();
+        assert_eq!(state.target(), saved.battery_state);
+        assert_eq!(
+            on_disk(state.config_file.path()).ac_state.perf_mode,
+            PerfMode::Performance
+        );
     }
 
     #[test]

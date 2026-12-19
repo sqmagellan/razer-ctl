@@ -43,7 +43,7 @@ pub fn set_main_loop_wake(wake: impl Fn() + Send + Sync + 'static) {
 }
 
 #[cfg(target_os = "windows")]
-fn wake_main_loop() {
+pub fn wake_main_loop() {
     if let Some(w) = MAIN_LOOP_WAKE.get() {
         w();
     }
@@ -295,7 +295,7 @@ pub fn gpu_process_names() -> Vec<String> {
     Vec::new()
 }
 
-/// Open a text file for hand editing ("Edit rules..."). Notepad, not the file's
+/// Open a text file for hand editing ("Edit config and view guide..."). Notepad, not the file's
 /// association: `.toml` has none on a stock Windows, and Notepad is always there.
 #[cfg(target_os = "windows")]
 pub fn open_in_editor(path: &std::path::Path) -> Result<()> {
@@ -395,12 +395,10 @@ pub fn notify(_text: &str) -> bool {
     false
 }
 
-/// Ask whether to restart Windows now, Yes/No with **No** the default (Enter or a stray
-/// click on the default keeps working), and restart on Yes. Blocks: call it off the tray's
-/// event loop. For the Mini-LED panel mode, which the firmware applies only at a start.
-/// The restart is `shutdown /r /t 0`: programs are asked to close, not killed.
+/// Both actions are disruptive. Enter, closing the dialog, or a failed
+/// dialog must all leave the machine alone. Call off the tray thread.
 #[cfg(target_os = "windows")]
-pub fn offer_restart(text: &str) {
+fn confirm_action(text: &str) -> bool {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -411,11 +409,16 @@ pub fn offer_restart(text: &str) {
         MessageBoxW(
             HWND(0),
             &HSTRING::from(text),
-            &HSTRING::from("razer-tray"),
+            &HSTRING::from("Razer Tray"),
             MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND,
         )
     };
-    if answer != IDYES {
+    answer == IDYES
+}
+
+#[cfg(target_os = "windows")]
+pub fn offer_restart(text: &str) {
+    if !confirm_action(text) {
         log::info!("restart offer: declined; the change waits for the next restart");
         return;
     }
@@ -434,146 +437,98 @@ pub fn offer_restart(text: &str) {
     log::info!("{text} (not restarting: Windows only)");
 }
 
-#[cfg(target_os = "windows")]
 pub fn gpu_taskkill() -> Result<()> {
-    use std::os::windows::process::CommandExt;
-
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-    let output = match procCommand::new("nvidia-smi")
-        .args(["--query-compute-apps=name,pid", "--format=csv,noheader"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
+    use anyhow::Context;
+    let mut query = procCommand::new("nvidia-smi");
+    #[cfg(target_os = "windows")]
     {
-        Ok(o) => o,
-        Err(e) => {
-            // No NVIDIA tools on PATH (or it failed to launch). Nothing to terminate;
-            // don't panic -- this runs from the tray event loop and a panic here would
-            // crash/recover-churn the app the moment the user clicks the menu item.
-            log::info!("nvidia-smi not available ({e}); skipping dGPU terminate");
-            return Ok(());
-        }
-    };
-
-    if !output.status.success() {
-        log::info!("nvidia-smi command failed or no GPU processes found");
-        return Ok(());
+        use std::os::windows::process::CommandExt;
+        query.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
+    let output = query
+        .args([
+            "--query-compute-apps=process_name,pid",
+            "--format=csv,noheader",
+        ])
+        .output()
+        .context("Could not run nvidia-smi. Check the NVIDIA driver.")?;
+    anyhow::ensure!(output.status.success(), "Could not list NVIDIA GPU apps.");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let lines = stdout.lines();
-
-    let mut pids_to_kill = Vec::new();
-
-    for line in lines {
-        let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-        if parts.len() != 2 {
-            continue;
-        }
-
-        let name = parts[0];
-        let pid: u32 = match parts[1].parse() {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-
-        // Skip the compositor/shell (on this hardware nvidia-smi lists dwm/explorer/
-        // shell hosts as GPU users) and any process whose name nvidia-smi couldn't
-        // read -- it emits a bracketed placeholder like "[Insufficient Permissions]"
-        // for protected/elevated processes, and killing a PID whose name we can't
-        // even read is unsafe.
-        let unreadable =
-            name.starts_with('[') || name.eq_ignore_ascii_case("Insufficient Permissions");
-        if unreadable || librazer::process_guard::is_protected_process(name) {
-            log::info!("Skipping protected/unreadable process: {} ({})", pid, name);
-        } else {
-            pids_to_kill.push((pid, name.to_string()));
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessRefreshKind::new());
+    let mut targets = Vec::new();
+    for (pid, name) in stdout
+        .lines()
+        .filter_map(librazer::process_guard::gpu_candidate)
+    {
+        let pid = sysinfo::Pid::from(pid as usize);
+        if let Some(p) = sys
+            .process(pid)
+            .filter(|p| librazer::process_guard::same_process_name(p.name(), name))
+        {
+            targets.push((pid, name, p.start_time()));
         }
     }
+    targets.sort_unstable();
+    targets.dedup();
+    if targets.is_empty() {
+        return gpu_message("No GPU compute apps were found that can be closed.");
+    }
 
-    if pids_to_kill.is_empty() {
-        log::info!("No GPU-using processes to kill.");
+    let mut names: Vec<_> = targets.iter().map(|&(_, name, _)| name).collect();
+    names.sort_unstable();
+    names.dedup();
+    let text = format!(
+        "Force close these GPU apps? Unsaved work will be lost.\n\n{}",
+        names.join("\n")
+    );
+    #[cfg(target_os = "windows")]
+    let confirmed = confirm_action(&text);
+    #[cfg(not(target_os = "windows"))]
+    let confirmed = native_dialog::MessageDialog::new()
+        .set_type(native_dialog::MessageType::Warning)
+        .set_title("Razer Tray")
+        .set_text(&text)
+        .show_confirm()?;
+    if !confirmed {
         return Ok(());
     }
 
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(ProcessRefreshKind::new());
-
-    for (pid, name) in pids_to_kill {
-        if let Some(process) = sys.process(sysinfo::Pid::from(pid as usize)) {
-            // Defense in depth: trust the OS-resolved name, not nvidia-smi's. The
-            // OS can read names (e.g. "dwm.exe") that nvidia-smi reports only as
-            // "[Insufficient Permissions]", so this catches protected processes the
-            // parse-loop guard above couldn't identify by name.
-            let real_name = process.name();
-            if librazer::process_guard::is_protected_process(real_name) {
-                log::info!("Skipping protected process: {} ({})", pid, real_name);
-                continue;
-            }
-            log::info!("Attempting to kill process {} ({})", pid, name);
-            if process.kill_with(Signal::Kill).unwrap_or(false) {
-                log::info!("Successfully killed PID {}", pid);
-            } else {
-                log::info!("Failed to kill PID {}", pid);
-            }
+    // Only the processes the user saw. Apps may have exited, or their PIDs
+    // may now belong to different processes, while the dialog was open.
+    let mut current = System::new();
+    current.refresh_processes_specifics(ProcessRefreshKind::new());
+    let mut failed = Vec::new();
+    for (pid, name, started) in targets {
+        let Some(p) = current.process(pid) else {
+            continue;
+        };
+        if p.start_time() != started || !librazer::process_guard::same_process_name(p.name(), name)
+        {
+            continue;
+        }
+        let signal = if cfg!(windows) {
+            Signal::Kill
         } else {
-            log::info!("Process with PID {} not found", pid);
+            Signal::Term
+        };
+        if !p.kill_with(signal).unwrap_or(false) {
+            failed.push(name);
         }
     }
-
+    if !failed.is_empty() {
+        gpu_message(&format!("Could not close {}", failed.join(", ")))?;
+    }
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-pub fn gpu_taskkill() -> Result<()> {
-    // dGPU process termination for Linux
-    let output = procCommand::new("nvidia-smi")
-        .args(["--query-compute-apps=name,pid", "--format=csv,noheader"])
-        .output();
-
-    if output.is_err() {
-        log::info!("nvidia-smi not found or no GPU processes");
-        return Ok(());
-    }
-
-    let output = output?;
-    if !output.status.success() {
-        return Ok(());
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut system = System::new();
-    system.refresh_processes_specifics(ProcessRefreshKind::new());
-
-    for line in stdout.lines() {
-        let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-        if parts.len() != 2 {
-            continue;
-        }
-
-        let name = parts[0];
-        let pid: usize = match parts[1].parse() {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-
-        let unreadable =
-            name.starts_with('[') || name.eq_ignore_ascii_case("Insufficient Permissions");
-        if unreadable || librazer::process_guard::is_protected_process(name) {
-            log::info!("Skipping protected/unreadable process: {} ({})", pid, name);
-            continue;
-        }
-
-        if let Some(process) = system.process(sysinfo::Pid::from(pid)) {
-            let real_name = process.name();
-            if librazer::process_guard::is_protected_process(real_name) {
-                log::info!("Skipping protected process: {} ({})", pid, real_name);
-                continue;
-            }
-            log::info!("Terminating GPU process: {} (PID: {})", real_name, pid);
-            process.kill_with(Signal::Term);
-        }
-    }
-
+pub fn gpu_message(text: &str) -> Result<()> {
+    native_dialog::MessageDialog::new()
+        .set_type(native_dialog::MessageType::Info)
+        .set_title("Razer Tray")
+        .set_text(text)
+        .show_alert()?;
     Ok(())
 }
 
@@ -975,6 +930,57 @@ fn nvidia_smi_sample() -> Result<(u32, Option<f32>), String> {
     })
 }
 
+/// Only the tooltip needs watts. A manual fan can still need temperature
+/// samples during a long unattended render, including with the display off.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Demand {
+    Paused,
+    Guard,
+    Tooltip,
+}
+
+#[cfg(any(windows, test))]
+fn telemetry_demand(display: bool, locked: bool, idle_ms: Option<u32>, guard: bool) -> Demand {
+    if display && !locked && idle_ms.is_none_or(|ms| ms < 60_000) {
+        Demand::Tooltip
+    } else if guard {
+        Demand::Guard
+    } else {
+        Demand::Paused
+    }
+}
+
+#[cfg(windows)]
+pub struct Telemetry {
+    demand: std::sync::Arc<std::sync::Mutex<Demand>>,
+    worker: std::thread::Thread,
+    last: Demand,
+}
+
+#[cfg(windows)]
+impl Telemetry {
+    pub fn update(&mut self, input: Option<u32>, guard: bool) {
+        // GetLastInputInfo and GetTickCount use the same wrapping millisecond clock.
+        let idle = input.map(|tick| {
+            // SAFETY: GetTickCount takes no arguments and has no preconditions.
+            let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
+            now.wrapping_sub(tick)
+        });
+        let next = telemetry_demand(
+            DISPLAY_ON.load(Ordering::Relaxed),
+            SESSION_LOCKED.load(Ordering::Relaxed),
+            idle,
+            guard,
+        );
+        if next != self.last {
+            *self.demand.lock().unwrap_or_else(|e| e.into_inner()) = next;
+            self.last = next;
+            self.worker.unpark();
+        }
+    }
+}
+
 /// Poll dGPU temperature and power on a background thread.
 ///
 /// The temperature comes from D3DKMT ([`d3dkmt_temperature`]), a typed call through the
@@ -1001,7 +1007,7 @@ fn nvidia_smi_sample() -> Result<(u32, Option<f32>), String> {
 /// permanently empty tooltip for the whole session. Once it is dropped the monitor keeps
 /// going on D3DKMT alone, and stops only when that fails as many rounds in a row too.
 #[cfg(target_os = "windows")]
-pub fn spawn_gpu_telemetry_monitor() {
+pub fn spawn_gpu_telemetry_monitor() -> Telemetry {
     use std::sync::atomic::Ordering;
 
     let mut smi_failures = 0u32;
@@ -1015,7 +1021,20 @@ pub fn spawn_gpu_telemetry_monitor() {
     // Polls in a row with the GPU confirmed awake (Some(g) && !g.asleep).
     // An unreadable state (None) must not increment this.
     let mut awake_polls = 0u32;
-    std::thread::spawn(move || loop {
+    let demand = std::sync::Arc::new(std::sync::Mutex::new(Demand::Paused));
+    let requested = demand.clone();
+    let worker = std::thread::spawn(move || loop {
+        let current = *requested.lock().unwrap_or_else(|e| e.into_inner());
+        if current == Demand::Paused {
+            clear_gpu_temp();
+            DGPU_POWER.store(0, Ordering::Relaxed);
+            GPU_POWER_CW.store(GPU_UNAVAILABLE, Ordering::Relaxed);
+            last_watts = None;
+            awake_polls = 0;
+            // unpark retains its token even if the transition raced this check.
+            std::thread::park();
+            continue;
+        }
         let gpu = nvidia_gpu();
         static FIRST_STATE: std::sync::Once = std::sync::Once::new();
         FIRST_STATE.call_once(|| log::info!("dGPU: {gpu:?}"));
@@ -1064,13 +1083,10 @@ pub fn spawn_gpu_telemetry_monitor() {
         }
 
         let last = last_watts.map(|(at, temp)| (at.elapsed(), temp));
-        // Gate only nvidia-smi tooltip power sampling when the display is off (D3DKMT
-        // above keeps feeding the fan guard for display-off renders). Require confirmed
-        // D0 polls and re-check PnP right before spawning nvidia-smi.
+        // The guard still needs the fallback temperature when D3DKMT is unavailable.
         let need_smi_for_temp = kmt_temp.is_none();
-        let display_on = DISPLAY_ON.load(Ordering::Relaxed);
         if !smi_dropped
-            && (display_on || need_smi_for_temp)
+            && (current == Demand::Tooltip || need_smi_for_temp)
             && smi_allowed(awake_polls)
             && watts_due(kmt_temp, last)
             && nvidia_gpu().is_some_and(|g| !g.asleep)
@@ -1135,6 +1151,11 @@ pub fn spawn_gpu_telemetry_monitor() {
 
         std::thread::sleep(GPU_POLL_INTERVAL);
     });
+    Telemetry {
+        demand,
+        worker: worker.thread().clone(),
+        last: Demand::Paused,
+    }
 }
 
 /// What woke the machine, as far as the tray can tell. See [`take_wake`].
@@ -2092,6 +2113,20 @@ mod tests {
     use super::{
         kmt_celsius, parse_gpu_telemetry, parse_hotkey, smi_allowed, watts_due, WATTS_EVERY,
     };
+
+    #[test]
+    fn idle_telemetry_pauses_without_losing_thermal_protection() {
+        use super::{telemetry_demand as demand, Demand::*};
+        for guard in [false, true] {
+            let background = if guard { Guard } else { Paused };
+            assert_eq!(demand(true, false, Some(59_999), guard), Tooltip);
+            assert_eq!(demand(true, false, Some(60_000), guard), background);
+            assert_eq!(demand(false, false, Some(0), guard), background);
+            assert_eq!(demand(true, true, Some(0), guard), background);
+            assert_eq!(demand(true, false, None, guard), Tooltip);
+            assert_eq!(demand(true, false, Some(0), guard), Tooltip);
+        }
+    }
 
     #[test]
     fn gpu_telemetry_parses_whole_and_decimal_temperatures() {

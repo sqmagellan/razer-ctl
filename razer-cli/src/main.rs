@@ -153,7 +153,7 @@ impl Cli for feature::KbdLighting {
     fn cmd(&self) -> Option<Command> {
         Some(
             clap::Command::new(self.name())
-                .about("Control keyboard RGB backlight effect (the current effect is shown by `auto json`)")
+                .about("Set a keyboard effect or static color. `auto json` reads only the stored effect.")
                 .subcommand(
                     clap::Command::new("effect")
                         .about("Set the backlight effect (off/spectrum/wave/breathing)")
@@ -165,10 +165,11 @@ impl Cli for feature::KbdLighting {
                 )
                 .subcommand(
                     clap::Command::new("color")
+                        .visible_alias("static")
                         .about(
-                            "Show a custom color: one #rrggbb for the whole keyboard, or six \
-                             for the rows top to bottom. Not kept by the keyboard: sleep \
-                             brings the effect back (the tray repaints its own color).",
+                            "Set a static color, e.g. 44d62c. On mapped keyboards you can also \
+                             give six row colors or preview the battery bar. Sleep may reset \
+                             the color. The tray restores its own selection.",
                         )
                         .arg(
                             arg!([COLORS] ... "Colors")
@@ -195,11 +196,14 @@ impl Cli for feature::KbdLighting {
         match matches.subcommand() {
             Some((ident, sub)) if ident == self.name() => match sub.subcommand() {
                 Some(("color", m)) => {
-                    if !keyboard::supports_custom_frame(device.info.pid) {
-                        bail!(
-                            "custom color is not mapped for this model ({:#06x})",
+                    if !keyboard::supports_static(device.info.pid) {
+                        return Err(anyhow::Error::new(
+                            librazer::packet::ResponseError::NotSupported,
+                        )
+                        .context(format!(
+                            "keyboard colors are not mapped for this model ({:#06x})",
                             device.info.pid
-                        );
+                        )));
                     }
                     use librazer::state::PerfMode as Mode;
                     let colors: Vec<Rgb> = m
@@ -232,8 +236,14 @@ impl Cli for feature::KbdLighting {
                                 percent,
                                 charging: m.get_flag("charging"),
                             });
+                    if !keyboard::supports_custom_frame(device.info.pid)
+                        && (colors.len() > 1 || battery.is_some())
+                    {
+                        return Err(anyhow::Error::new(librazer::packet::ResponseError::NotSupported)
+                            .context("this keyboard supports one static color only. Omit row colors and --battery"));
+                    }
                     let frame = keyboard::render(color, perf, battery);
-                    command::set_keyboard_frame(device, &frame)?;
+                    command::set_keyboard_color(device, device.info.pid, &frame)?;
                     println!("Keyboard color set");
                     Ok(())
                 }
@@ -799,7 +809,7 @@ fn probe(
     };
     let (capture, unrestored) = capture;
     eprint!("{}", librazer::probe::summary(&capture));
-    let json = serde_json::to_string_pretty(&capture)? + "\n";
+    let json = capture.to_json()?;
     match out {
         Some(path) => {
             std::fs::write(path, json)?;
@@ -1061,7 +1071,10 @@ fn json_status(device: &Laptop) -> Result<JsonStatus> {
 fn taskkill() -> Result<()> {
     // Run nvidia-smi to get PIDs of GPU processes
     let output = match procCommand::new("nvidia-smi")
-        .args(["--query-compute-apps=pid", "--format=csv,noheader"])
+        .args([
+            "--query-compute-apps=process_name,pid",
+            "--format=csv,noheader",
+        ])
         .output()
     {
         Ok(o) => o,
@@ -1077,28 +1090,25 @@ fn taskkill() -> Result<()> {
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let pids: Vec<u32> = stdout
+    let candidates: Vec<_> = stdout
         .lines()
-        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .filter_map(librazer::process_guard::gpu_candidate)
         .collect();
 
-    if pids.is_empty() {
-        println!("No GPU-using processes found.");
+    if candidates.is_empty() {
+        println!("No eligible GPU compute processes found.");
         return Ok(());
     }
-
-    println!("GPU-using PIDs found: {:?}", pids);
 
     let mut sys = System::new();
     sys.refresh_processes_specifics(ProcessRefreshKind::new());
 
-    for pid in pids {
+    for (pid, reported_name) in candidates {
         if let Some(process) = sys.process(sysinfo::Pid::from(pid as usize)) {
             let name = process.name();
-            // Never kill the compositor/shell: on this hardware nvidia-smi reports
-            // dwm/explorer/etc. as GPU users, and killing them tears down the session.
-            if librazer::process_guard::is_protected_process(name) {
-                println!("Skipping protected process {} ({})", pid, name);
+            // gpu_candidate has excluded protected names. Skip a recycled PID too.
+            if !librazer::process_guard::same_process_name(name, reported_name) {
+                println!("Skipping PID {pid} because its name changed");
                 continue;
             }
             println!("Killing process {} ({})", pid, name);
@@ -1853,6 +1863,54 @@ mod tests {
                 .count();
             assert_eq!(tries, 1, "{pid:#06x}: a 0x05 is final");
         }
+    }
+
+    #[test]
+    fn static_color_uses_the_model_protocol_and_rejects_unsupported_layouts() {
+        for pid in [0x023a, 0x0245, 0x024b] {
+            let laptop = Simulation::new(model(&model_json(pid))).detect();
+            laptop.drain_exchanges();
+            auto(&laptop, &["kbd-lighting", "static", "#123456"]).unwrap();
+            let sent = laptop.drain_exchanges();
+            let idx = usize::from(pid == 0x0245);
+            assert_eq!(sent.len(), 1 + 2 * idx);
+            assert_eq!(sent[idx].command, 0x030a);
+            assert_eq!(sent[idx].args, [6, 0x12, 0x34, 0x56]);
+            auto(&laptop, &["kbd-lighting", "color", "--perf", "silent"]).unwrap();
+            assert_eq!(laptop.drain_exchanges()[idx].args, [6, 0xfc, 0xc4, 0x19]);
+            assert!(auto(
+                &laptop,
+                &["kbd-lighting", "color", "123456", "--battery", "50"]
+            )
+            .is_err());
+            assert!(auto(
+                &laptop,
+                &[
+                    "kbd-lighting",
+                    "color",
+                    "111111",
+                    "222222",
+                    "333333",
+                    "444444",
+                    "555555",
+                    "666666"
+                ]
+            )
+            .is_err());
+            assert!(laptop.drain_exchanges().is_empty());
+        }
+        let laptop = Simulation::new(model(&model_json(0x029f))).detect();
+        laptop.drain_exchanges();
+        auto(&laptop, &["kbd-lighting", "static", "112233"]).unwrap();
+        let sent = laptop.drain_exchanges();
+        assert_eq!(sent.len(), 7);
+        assert!(sent[..6].iter().all(|e| e.command == 0x030b));
+        assert_eq!(sent[6].args, [5, 0]);
+        let laptop = Simulation::new(model(&model_json(0x0246))).detect();
+        laptop.drain_exchanges();
+        let err = auto(&laptop, &["kbd-lighting", "static", "112233"]).unwrap_err();
+        assert_eq!(ExitCode::classify(&err), ExitCode::Unsupported);
+        assert!(laptop.drain_exchanges().is_empty());
     }
 
     #[test]

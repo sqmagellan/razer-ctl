@@ -1,10 +1,15 @@
 #![windows_subsystem = "windows"]
 
+#[cfg(windows)]
+mod color_picker;
 mod config;
+mod diagnostics;
 mod gpu_sleep;
 mod menu;
 mod platform;
 mod program;
+#[cfg(all(test, windows))]
+mod resource_tests;
 mod rule_checks;
 mod rules;
 mod rules_form;
@@ -84,19 +89,15 @@ fn init_logging_to_file() -> Result<()> {
 /// when the HID stack is least likely to be ready.
 fn detect_with_retry() -> Result<device::Device> {
     let mut delay = std::time::Duration::from_secs(1);
-    let mut last = None;
-    for attempt in 1..=6 {
+    for attempt in 1..=5 {
         match device::Device::detect() {
             Ok(d) => return Ok(d),
-            Err(e) => {
-                log::warn!("device detect attempt {attempt} failed: {e:?}");
-                last = Some(e);
-            }
+            Err(e) => log::warn!("device detect attempt {attempt} failed: {e:?}"),
         }
         std::thread::sleep(delay);
         delay = (delay * 2).min(std::time::Duration::from_secs(8));
     }
-    Err(last.unwrap_or_else(|| anyhow::anyhow!("device detection failed")))
+    device::Device::detect()
 }
 
 /// An input gap at least this long may have let the keyboard backlight fade, which can
@@ -170,7 +171,7 @@ fn main() -> Result<()> {
     // Sample dGPU temp/power in the background for the tooltip. Fails open: no NVIDIA
     // tools or no dGPU means the tooltip simply omits those fields.
     #[cfg(target_os = "windows")]
-    platform::spawn_gpu_telemetry_monitor();
+    let mut telemetry = platform::spawn_gpu_telemetry_monitor();
 
     let mut device = match detect_with_retry() {
         Ok(d) => {
@@ -258,11 +259,15 @@ fn main() -> Result<()> {
     // so where it's seen: the menu says it too, but nobody opens the menu to find out that
     // nothing is wrong. Off the main thread, so the tray comes up behind the dialog.
     if let Some(error) = config_file.corrupt() {
+        let backup = if config_file.is_blocked() {
+            "A backup could not be saved. Your file is still in place."
+        } else {
+            "A backup was saved beside the original file."
+        };
         let text = format!(
-            "razer-tray's settings file has an error, so it was not loaded:\n{}\n\n{error}\n\nA \
-             copy was kept beside it. Until the file is fixed, or you pick \"Reset settings to \
-             defaults\" in the tray menu, razer-tray will not change the laptop's settings by \
-             itself.",
+            "Could not load settings from {}\n\n{error}\n\n{backup}\n\n\
+             Fix the file or choose Reset settings to defaults in the tray menu. \
+             Until then, menu changes apply temporarily and won't be saved.",
             config_file.path().display()
         );
         std::thread::spawn(move || {
@@ -283,7 +288,6 @@ fn main() -> Result<()> {
     log::info!("config mode at startup: {:?}", state.mode());
     state.warning = platform::detect_synapse();
     state.refresh_rates = platform::refresh_rates();
-    state.custom_colors = librazer::keyboard::supports_custom_frame(device.info().pid);
     state.pid = device.info().pid;
     // Read only. The panel mode is never written at startup.
     state.detect_panel(&device);
@@ -318,10 +322,12 @@ fn main() -> Result<()> {
         }
     }
 
+    #[cfg(windows)]
+    let mut color_picker: Option<color_picker::Picker> = None;
     let menu_channel = MenuEvent::receiver();
     let tray_channel = TrayIconEvent::receiver();
 
-    // "Rules window...": the window runs on its own thread, sends new rule lists here and
+    // "Manage rules...": the window runs on its own thread, sends new rule lists here and
     // reads the tray's rules back from `rules_shared` (see rules_window.rs).
     let rules_shared = std::sync::Arc::new(std::sync::Mutex::new(rules_window::Shared::default()));
     let (rules_tx, rules_rx) = std::sync::mpsc::channel::<rules_window::Change>();
@@ -445,11 +451,33 @@ fn main() -> Result<()> {
                     rules_dirty = true;
                     last_app_scan_timestamp = now - std::time::Duration::from_secs(10);
                 }
+                if state.select_editor(event.id.as_ref(), Some(&tray_icon)) {
+                    continue;
+                }
+                #[cfg(windows)]
+                if event
+                    .id
+                    .as_ref()
+                    .strip_prefix(menu::edit_prefix(state.edit_profile))
+                    == Some(color_picker::MENU_ID)
+                {
+                    if color_picker.is_none() && librazer::keyboard::supports_static(state.pid) {
+                        color_picker = Some(color_picker::Picker::open(
+                            (state.ac_power, state.edit_profile),
+                            state.menu_base(),
+                        ));
+                    }
+                    continue;
+                }
+                if event.id.as_ref() == diagnostics::SAVE {
+                    diagnostics::open(state.pid);
+                    continue;
+                }
                 if event.id == MenuId("dgpu_terminate_proc".to_string()) {
-                    log::info!("match event id");
                     std::thread::spawn(|| {
                         if let Err(e) = platform::gpu_taskkill() {
                             log::warn!("dGPU taskkill failed: {e:?}");
+                            let _ = platform::gpu_message(&e.to_string());
                         }
                     });
                 } else if rules::is_toggle_id(event.id.as_ref()) {
@@ -670,7 +698,17 @@ fn main() -> Result<()> {
                 state.refresh_ui(&tray_icon);
             }
 
-            if !tick_due && !power_event && wake_source.is_none() && !did_user_action {
+            // A closed color picker wakes the loop so its pick applies without the tick.
+            #[cfg(windows)]
+            let picker_done = color_picker.as_ref().is_some_and(|d| d.finished());
+            #[cfg(not(windows))]
+            let picker_done = false;
+            if !tick_due
+                && !power_event
+                && wake_source.is_none()
+                && !did_user_action
+                && !picker_done
+            {
                 return Ok(());
             }
 
@@ -680,6 +718,13 @@ fn main() -> Result<()> {
                 // Not for a mode the EC acknowledged and ignored: that handle works.
                 if sync_failures >= 3 && !state.perf_retry.pending {
                     match device::Device::detect() {
+                        Ok(d) if d.info().pid != state.pid => {
+                            // A new PID may need different fan bounds, init and lighting.
+                            log::warn!(
+                                "ignoring a different device during recovery ({:#06x})",
+                                d.info().pid
+                            );
+                        }
                         Ok(d) => {
                             // A re-enumerated device may have reset: re-apply intent, not just
                             // probe, and replay its init sequence first.
@@ -715,6 +760,7 @@ fn main() -> Result<()> {
             let became_known = polled.is_some() && !state.power_known;
             if became_known {
                 state.power_known = true;
+                state.menu_dirty = true;
             }
             let ac_now = polled.unwrap_or(state.ac_power);
             let source_changed = ac_now != state.ac_power;
@@ -881,6 +927,21 @@ fn main() -> Result<()> {
                 }
             }
 
+            // Handle a closed picker after power, config and rule changes.
+            #[cfg(windows)]
+            if let Some(dialog) = color_picker.take_if(|d| d.finished()) {
+                // A hand edit made while the dialog was open first, as for a menu pick.
+                if state.reload_config_if_changed(&tray_icon) {
+                    rules_dirty = true;
+                    last_app_scan_timestamp = now - std::time::Duration::from_secs(10);
+                }
+                if let Some(pick) =
+                    dialog.result((state.ac_power, state.edit_profile), state.menu_base())
+                {
+                    state.update(&mut tray_icon, pick, Pick::Menu, &device)?;
+                }
+            }
+
             // Sample input once per tick for the charger idle gate, fade check, and Mirror.
             let input_tick = platform::last_input_tick();
             let new_input = match (input_tick, last_polled_input_tick) {
@@ -907,6 +968,8 @@ fn main() -> Result<()> {
                     state.read_fan_guard_temps(&device);
                 }
             }
+            #[cfg(windows)]
+            telemetry.update(input_tick, state.fan_guard_watches());
             if state.update_fan_guard(now) | state.tick_guards() {
                 state.rebuild_menu(Some(&tray_icon));
             }
@@ -968,6 +1031,7 @@ fn main() -> Result<()> {
                 if cur != prev
                     && cur.wrapping_sub(prev) >= KEYBOARD_FADE_MS
                     && io_ok
+                    && librazer::keyboard::supports_custom_frame(state.pid)
                     && state.has_custom_color()
                 {
                     state.paint_keyboard(&device, true);

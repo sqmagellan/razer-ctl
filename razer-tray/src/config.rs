@@ -144,6 +144,7 @@ impl ConfigFile {
                     self.path.display()
                 );
                 self.persist_blocked = true;
+                self.corrupt = None;
                 return ConfigState::default();
             }
         };
@@ -156,7 +157,7 @@ impl ConfigFile {
             }
             Err(e) => {
                 log::error!("config at {} could not be parsed: {e}", self.path.display());
-                self.persist_blocked = !self.salvage();
+                self.persist_blocked = !self.salvage(&text);
                 self.corrupt = Some(e.to_string());
                 ConfigState::default()
             }
@@ -166,24 +167,43 @@ impl ConfigFile {
     /// Keep a copy of an unparseable file. Timestamped, so a second bad file does not
     /// overwrite the evidence of the first (the old name was first-wins, and then the
     /// second bad file was not kept at all). Returns whether the copy exists.
-    fn salvage(&self) -> bool {
+    fn salvage(&self, text: &str) -> bool {
         let secs = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let salvage = self.path.with_extension(format!("toml.invalid-{secs}"));
-        match std::fs::copy(&self.path, &salvage) {
-            Ok(_) => {
-                log::error!(
-                    "kept a copy at {}. Not applying the config or saving over it until it \
-                     parses again or the settings are reset from the tray menu.",
-                    salvage.display()
-                );
+            .unwrap_or_default()
+            .as_secs();
+        match self.save_invalid(text, secs) {
+            Ok(path) => {
+                log::error!("kept a copy of the invalid config at {}", path.display());
                 true
             }
             Err(e) => {
                 log::error!("could not preserve the unparseable config ({e}); NOT saving over it");
                 false
+            }
+        }
+    }
+
+    // Save the bytes we actually parsed. Another edit can land before the
+    // copy, and two launches within a second must not overwrite a backup.
+    fn save_invalid(&self, text: &str, secs: u64) -> std::io::Result<PathBuf> {
+        use std::io::Write;
+        let mut path = self.path.with_extension(format!("toml.invalid-{secs}"));
+        let mut suffix = 0;
+        loop {
+            match std::fs::File::create_new(&path) {
+                Ok(mut file) => {
+                    file.write_all(text.as_bytes())?;
+                    file.sync_all()?;
+                    return Ok(path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    suffix += 1;
+                    path = self
+                        .path
+                        .with_extension(format!("toml.invalid-{secs}-{suffix}"));
+                }
+                Err(e) => return Err(e),
             }
         }
     }
@@ -201,9 +221,13 @@ impl ConfigFile {
             return DiskState::Unchanged;
         }
         // Deleted while we run: nothing to adopt or protect, so the next save recreates it.
-        if !self.path.exists() {
-            self.stamp = None;
-            return DiskState::Unchanged;
+        match self.path.try_exists() {
+            Ok(false) => {
+                self.stamp = None;
+                return DiskState::Unchanged;
+            }
+            Err(_) => return DiskState::EditedButInvalid,
+            Ok(true) => {}
         }
         let stamp = stamp_of(&self.path);
         let Ok(text) = std::fs::read_to_string(&self.path) else {
@@ -242,11 +266,18 @@ impl ConfigFile {
         if self.corrupt.is_none() {
             anyhow::bail!("nothing to reset: the config parses");
         }
-        if self.persist_blocked {
-            if !self.salvage() {
+        if self.persist_blocked || self.changed_on_disk() {
+            // The startup backup no longer covers an invalid hand edit.
+            let stamp = stamp_of(&self.path);
+            let text = std::fs::read_to_string(&self.path)?;
+            if toml::from_str::<ConfigState>(&text).is_ok() {
+                anyhow::bail!("the settings file has been fixed since the menu opened");
+            }
+            if !self.salvage(&text) {
                 anyhow::bail!("not resetting: the unparseable config could not be copied aside");
             }
             self.persist_blocked = false;
+            self.stamp = stamp;
         }
         let error = self.corrupt.take();
         if let Err(e) = self.store(config) {
@@ -288,6 +319,11 @@ impl ConfigFile {
                 .with_context(|| format!("creating {}", tmp.display()))?;
             f.write_all(text.as_bytes())?;
             f.sync_all()?;
+        }
+        // An edit can also arrive while the temp file is being flushed.
+        if self.changed_on_disk() {
+            let _ = std::fs::remove_file(&tmp);
+            anyhow::bail!("settings changed during the save. Keeping the newer file");
         }
         std::fs::rename(&tmp, &self.path)
             .with_context(|| format!("replacing {}", self.path.display()))?;
@@ -425,6 +461,42 @@ mod tests {
             f.reset(&ConfigState::first_run()).is_err(),
             "only a corrupt file resets"
         );
+    }
+
+    #[test]
+    fn two_backups_in_the_same_second_keep_both_versions() {
+        let file = ConfigFile::at(scratch("collision"));
+        let first = file.save_invalid("a = [", 123).unwrap();
+        let second = file.save_invalid("b = [", 123).unwrap();
+        assert_eq!(std::fs::read_to_string(first).unwrap(), "a = [");
+        assert_eq!(std::fs::read_to_string(second).unwrap(), "b = [");
+    }
+
+    #[test]
+    fn reset_preserves_a_new_invalid_edit_and_refuses_a_valid_one() {
+        let path = scratch("reset-edit");
+        let mut file = ConfigFile::at(path.clone());
+        std::fs::write(&path, "a = [").unwrap();
+        file.load();
+        std::fs::write(&path, "enforce = true").unwrap();
+        assert!(file.reset(&ConfigState::first_run()).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "enforce = true");
+        std::fs::write(&path, "another = [").unwrap();
+        file.reset(&ConfigState::first_run()).unwrap();
+        assert!(std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .any(|entry| std::fs::read_to_string(entry.path()).unwrap() == "another = ["));
+    }
+
+    #[test]
+    fn store_refuses_to_replace_an_unseen_edit() {
+        let path = scratch("stale-save");
+        let mut file = ConfigFile::at(path.clone());
+        file.store(&ConfigState::first_run()).unwrap();
+        std::fs::write(&path, "enforce = true").unwrap();
+        assert!(file.store(&ConfigState::default()).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "enforce = true");
     }
 
     #[test]
