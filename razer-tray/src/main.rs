@@ -405,6 +405,8 @@ fn main() -> Result<()> {
         // Schedule wake checks immediately upon taking the wake flag (before any fallible
         // click/menu HID exchange can return early and drop the consumed wake).
         let wake_source = platform::take_wake();
+        // Consume both flags even if a wake and a display change arrive together.
+        let display_changed = platform::take_display_changed();
         if let Some(source) = wake_source {
             let dominated = source == platform::WakeSource::DisplayOn
                 && wake_checks
@@ -436,6 +438,10 @@ fn main() -> Result<()> {
             state.warning = platform::detect_synapse();
             last_synapse_check = now;
             state.rebuild_menu(Some(&tray_icon));
+        } else if display_changed {
+            // Docking, changing resolution or switching between Extend and Duplicate
+            // can invalidate the menu without a wake. Never reapply a profile here.
+            state.update_refresh_rates(platform::refresh_rates(), Some(&tray_icon));
         }
         let mut did_user_action = false;
 
@@ -824,11 +830,7 @@ fn main() -> Result<()> {
             if now > last_config_check + std::time::Duration::from_secs(5) {
                 last_config_check = now;
                 if state.reload_config_if_changed(&tray_icon) {
-                    let rates = platform::refresh_rates();
-                    if rates != state.refresh_rates {
-                        state.refresh_rates = rates;
-                        state.rebuild_menu(Some(&tray_icon));
-                    }
+                    state.update_refresh_rates(platform::refresh_rates(), Some(&tray_icon));
                     last_app_scan_timestamp = now - std::time::Duration::from_secs(10);
                     rules_dirty = true;
                 }
@@ -844,17 +846,14 @@ fn main() -> Result<()> {
                 last_app_scan_timestamp = now;
             }
             if !state.app_profiles.is_empty() && app_scan_due {
-                app_scan_sys.refresh_processes_specifics(ProcessRefreshKind::new());
-                let running: Vec<String> = app_scan_sys
-                    .processes()
-                    .values()
-                    .map(|p| p.name().to_string())
-                    .collect();
-                // Power source is part of selection: a rule may be restricted to AC or
-                // battery, so an AC/battery transition can change which rule applies even
-                // when the running process set hasn't changed at all.
-                let matched =
-                    state::matching_app_profile(&state.app_profiles, &running, state.ac_power);
+                let matched = state::scan_app_profiles(&state.app_profiles, state.ac_power, || {
+                    app_scan_sys.refresh_processes_specifics(ProcessRefreshKind::new());
+                    app_scan_sys
+                        .processes()
+                        .values()
+                        .map(|p| p.name())
+                        .collect()
+                });
                 if matched != state.action.map(|a| a.rule) {
                     rule_checks.schedule(now);
                     match matched {

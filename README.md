@@ -39,7 +39,11 @@ history and measurements; `README.upstream.md` covers the original project.
   used yet, the menu offers **Set up**. Your first change copies the remaining settings from
   the active profile. Just looking leaves the other profile untouched, so the tray can still
   learn its settings when you first switch power sources.
-- **Screen refresh rate** per profile. Default: "Leave as Windows has it".
+- **Laptop refresh rate** applies to the built-in screen, even when an external monitor
+  is set as the main display. Each power profile defaults to **Leave as Windows has it**.
+  With two screens, choose **Extend** in Windows to adjust the laptop separately.
+  The menu appears when Windows offers at least two rates at the current resolution
+  and the laptop screen is active on its own display source.
 - **Panel mode** (Blade 16 2023, dual-mode panel): 3840x2400 at 120 Hz or 1920x1200 at 240 Hz, after
   a restart. `razer-cli auto panel [set uhd|fhd]`.
 - **Weak-charger guard** (on by default): on a USB-C charger, Performance and up run as Balanced.
@@ -109,7 +113,7 @@ Right-click the tray icon to open the menu. Left-click cycles performance modes.
 
 | Model | USB PID | Color support |
 |---|---|---|
-| Blade 15 Advanced (2019), Mercury and Late 2019 | `0x023A`, `0x0245`, `0x024B` | Single color, experimental. Tested in simulation only. |
+| Blade 15 Advanced (2019), Mercury and Late 2019 | `0x023A`, `0x0245`, `0x024B` | Single color. [Confirmed by a user on `0x0245`](../../issues/17#issuecomment-7955816351). Other 2019 models tested in simulation only. |
 | Blade 16 (2023) | `0x029F` | Single color, row colors and a battery level on the number keys |
 
 On the Blade 16, **Battery level on number keys** lights keys 1–0 in 10% increments and
@@ -126,7 +130,7 @@ run `razer-cli auto kbd-lighting effect spectrum`. The CLI leaves your tray prof
 
 On the Mid 2019 Blade (`0x0245`), the tray and CLI check whether switching to a static color
 changed the live brightness. If it changed, they restore the previous level and verify it.
-The displayed color and brightness behavior on 2019 hardware still need confirmation.
+Preserving Fn-key brightness during a color change still needs confirmation on 2019 hardware.
 If the lighting looks wrong or the menu is missing, a **Save diagnostic report…** file
 and a description of what you saw would help with [issue #17](../../issues/17).
 

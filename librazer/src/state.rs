@@ -1062,8 +1062,12 @@ impl AppProfile {
 
     /// Whether any of this rule's executables is in `running` (case-insensitive).
     pub fn matches(&self, running: &[String]) -> bool {
+        self.matches_names(running)
+    }
+
+    fn matches_names(&self, running: &[impl AsRef<str>]) -> bool {
         self.all_processes()
-            .any(|p| running.iter().any(|r| r.eq_ignore_ascii_case(p)))
+            .any(|p| running.iter().any(|r| r.as_ref().eq_ignore_ascii_case(p)))
     }
 }
 
@@ -1317,10 +1321,34 @@ pub fn matching_app_profile(
     running: &[String],
     ac_power: bool,
 ) -> Option<usize> {
+    best_app_profile(profiles, running, ac_power)
+}
+
+/// Ask the OS for process names only if a rule can run on this power source.
+/// Returning None also retires a previous match when unplugging the laptop.
+pub fn scan_app_profiles<'a>(
+    profiles: &[AppProfile],
+    ac_power: bool,
+    scan: impl FnOnce() -> Vec<&'a str>,
+) -> Option<usize> {
+    if !profiles
+        .iter()
+        .any(|p| p.enabled && p.allowed_on(ac_power) && p.all_processes().next().is_some())
+    {
+        return None;
+    }
+    best_app_profile(profiles, &scan(), ac_power)
+}
+
+fn best_app_profile(
+    profiles: &[AppProfile],
+    running: &[impl AsRef<str>],
+    ac_power: bool,
+) -> Option<usize> {
     profiles
         .iter()
         .enumerate()
-        .filter(|(_, p)| p.enabled && p.allowed_on(ac_power) && p.matches(running))
+        .filter(|(_, p)| p.enabled && p.allowed_on(ac_power) && p.matches_names(running))
         // max_by_key returns the LAST maximum; negate the index so ties resolve to the
         // earliest rule in the file instead of the latest.
         .max_by_key(|(i, p)| (p.priority, -(*i as i64)))
@@ -1785,6 +1813,46 @@ mod tests {
             process: process.into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn scans_only_when_a_rule_can_run_and_retires_ac_rules_on_unplug() {
+        let profiles = [
+            AppProfile {
+                enabled: false,
+                ..rule("disabled.exe")
+            },
+            rule(""),
+            AppProfile {
+                require_ac: Some(true),
+                processes: vec!["game.exe".into()],
+                ..rule("")
+            },
+            AppProfile {
+                require_ac: Some(true),
+                priority: 5,
+                ..rule("launcher.exe")
+            },
+        ];
+        let mut scans = 0;
+        for (ac, expected) in [(true, Some(3)), (false, None), (true, Some(3))] {
+            assert_eq!(
+                scan_app_profiles(&profiles, ac, || {
+                    scans += 1;
+                    vec!["GAME.EXE", "Launcher.exe"]
+                }),
+                expected
+            );
+        }
+        assert_eq!(scans, 2);
+        assert_eq!(
+            scan_app_profiles(&profiles[..2], true, || panic!("unneeded scan")),
+            None
+        );
+        assert_eq!(
+            scan_app_profiles(&profiles, true, || vec!["Game.exe"]),
+            Some(2)
+        );
     }
 
     #[test]

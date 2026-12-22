@@ -6,10 +6,21 @@ unless a user report is cited.
 
 ## Unreleased
 
+- Skip the game-rule process scan when no enabled rule can run on the current
+  power source. Reuse process names during game and Synapse checks.
+- GPU monitoring can recover after a driver outage. The tray queries the GPU only
+  when Windows confirms it is fully awake. Repeated failures slow optional
+  `nvidia-smi` retries to at most once every five minutes.
+- Fixed [#17](../../issues/17#issuecomment-7955816351) where the refresh rate menu could
+  change an external monitor set as the main display. **Laptop refresh rate** now lists
+  and changes rates on the built-in screen only. If Windows cannot address it separately,
+  the tray skips the change and hides the menu.
+
 - Added **Keyboard lighting → Static color** with presets and a Windows color picker.
   `razer-cli auto kbd-lighting static 0050ff` requests a steady blue. For [#17](../../issues/17)
   the Blade 15 Advanced (2019, Mercury and Late 2019) uses the standard static command
-  (`0x030a`, transaction `0xff`, effect `0x06` and RGB). This path has simulator coverage only.
+  (`0x030a`, transaction `0xff`, effect `0x06` and RGB). A [user confirmed static colors](../../issues/17#issuecomment-7955816351)
+  on `0x0245` with v0.9.10-rc.1. The other 2019 models have simulator coverage only.
   Protocol references include OpenRazer's [keyboard driver](https://github.com/openrazer/openrazer/blob/d2ef6275b0a4b8accc30df10993dd0c2ed7f26dd/driver/razerkbd_driver.c#L3086-L3128)
   and [matrix effects](https://github.com/openrazer/openrazer/blob/d2ef6275b0a4b8accc30df10993dd0c2ed7f26dd/driver/razerchromacommon.c#L274-L282).
   The Blade 16 retains its row writes and battery bar.

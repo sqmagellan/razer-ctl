@@ -420,7 +420,7 @@ pub fn build(
             .collect::<Vec<_>>(),
     )?)?;
 
-    // Display refresh rate for the current power source. Shown only when the display
+    // Laptop refresh rate for the selected profile. Shown only when the panel
     // offers more than one rate at its current resolution. A pick is stored in the
     // AC/battery profile like every other setting, so it switches with the power source.
     #[cfg(target_os = "windows")]
@@ -459,7 +459,7 @@ pub fn build(
             );
         }
         menu.append(&Submenu::with_items(
-            "Screen refresh rate",
+            "Laptop refresh rate",
             true,
             &items
                 .iter()

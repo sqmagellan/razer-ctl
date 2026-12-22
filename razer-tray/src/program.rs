@@ -500,6 +500,17 @@ impl ProgramState {
         }
     }
 
+    pub fn update_refresh_rates(
+        &mut self,
+        rates: Vec<u32>,
+        tray_icon: Option<&tray_icon::TrayIcon>,
+    ) {
+        if self.refresh_rates != rates {
+            self.refresh_rates = rates;
+            self.rebuild_menu(tray_icon);
+        }
+    }
+
     /// Rebuild the menu from the current intent, and show it if a tray icon is given.
     /// The one place the menu is rebuilt, so a new option can't be forgotten at one of
     /// several call sites.
@@ -2328,6 +2339,38 @@ mod tests {
             fan_speed: FanSpeed::Manual(3000),
             ..DeviceState::default()
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn display_changes_drop_stale_rate_choices_without_editing_the_profile() {
+        let profile = DeviceState {
+            display_refresh_hz: Some(120),
+            ..Default::default()
+        };
+        let mut state = test_state(profile);
+        state.update_refresh_rates(vec![60, 120], None);
+        assert_eq!(
+            state
+                .handle_event("refresh:120")
+                .unwrap()
+                .display_refresh_hz,
+            Some(120)
+        );
+        state.update_refresh_rates(vec![], None);
+        assert!(state.handle_event("refresh:120").is_none());
+        state.update_refresh_rates(vec![60], None);
+        assert!(state.handle_event("refresh:60").is_none());
+        state.update_refresh_rates(vec![60, 144], None);
+        assert!(state.handle_event("refresh:120").is_none());
+        assert_eq!(
+            state
+                .handle_event("refresh:144")
+                .unwrap()
+                .display_refresh_hz,
+            Some(144)
+        );
+        assert_eq!(state.ac_state, profile);
     }
 
     #[test]

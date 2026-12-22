@@ -9,6 +9,7 @@ pub mod command;
 pub mod cpu_cap;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub mod device;
+pub mod display;
 
 pub mod error;
 pub mod feature;

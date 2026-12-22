@@ -31,6 +31,22 @@ static SUSPENDED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "windows")]
 static POWER_STATUS_CHANGED: AtomicBool = AtomicBool::new(false);
 
+/// Coalesce display changes on the window thread. The tray owns the menu and
+/// enumerates modes on the main thread, outside the broadcast handler.
+#[cfg(windows)]
+static DISPLAY_CHANGED: AtomicBool = AtomicBool::new(false);
+
+pub fn take_display_changed() -> bool {
+    #[cfg(windows)]
+    {
+        DISPLAY_CHANGED.swap(false, Ordering::Relaxed)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Optional wakeup callback for the main `tao` event loop (registered before
 /// `spawn_display_state_monitor`).
 #[cfg(target_os = "windows")]
@@ -593,13 +609,31 @@ pub const GPU_UNAVAILABLE: u32 = u32::MAX;
 #[cfg(target_os = "windows")]
 const GPU_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Consecutive failed samples tolerated before the monitor gives up for the session.
-///
-/// At [`GPU_POLL_INTERVAL`] this is about a minute of grace, which covers a driver that
-/// isn't ready yet at login. The cost on a machine that genuinely has no NVIDIA tools is
-/// this many short-lived failed spawns, once per session.
-#[cfg(target_os = "windows")]
+/// Give the driver a minute to start. After that, try one sample every
+/// five minutes of wall time, still subject to demand and confirmed D0.
+#[cfg(any(windows, test))]
 const GPU_MAX_CONSECUTIVE_FAILURES: u32 = 12;
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct SmiRetry {
+    failures: u32,
+    retry_at: Option<std::time::Instant>,
+}
+
+#[cfg(any(windows, test))]
+impl SmiRetry {
+    fn ready(&self, now: std::time::Instant) -> bool {
+        self.retry_at.is_none_or(|at| now >= at)
+    }
+
+    fn failed(&mut self, now: std::time::Instant) {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures >= GPU_MAX_CONSECUTIVE_FAILURES {
+            self.retry_at = Some(now + std::time::Duration::from_secs(300));
+        }
+    }
+}
 
 /// Current dGPU temperature (°C) and board power (watts), if a reading is available.
 ///
@@ -680,6 +714,17 @@ pub fn gpu_temperature_sample() -> Option<(u32, std::time::Instant)> {
 #[cfg(not(target_os = "windows"))]
 pub fn gpu_temperature_sample() -> Option<(u32, std::time::Instant)> {
     None
+}
+
+/// DEVICE_POWER_STATE. D1/D2 and unspecified values are neither proof
+/// that it is safe to query the GPU nor evidence that the GPU is cool.
+#[cfg(any(windows, test))]
+fn gpu_power_asleep(state: u32) -> Option<bool> {
+    match state {
+        1 => Some(false), // D0
+        4 => Some(true),  // D3
+        _ => None,
+    }
 }
 
 /// The NVIDIA dGPU as the PnP manager sees it. Neither field is read from the GPU itself.
@@ -763,6 +808,7 @@ fn nvidia_gpu() -> Option<NvidiaGpu> {
                 continue;
             }
             let state = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+            let asleep = gpu_power_asleep(state)?;
             let mut luid = [0u8; 8];
             let mut luid_size = luid.len() as u32;
             let luid = (CM_Get_DevNode_PropertyW(
@@ -776,10 +822,7 @@ fn nvidia_gpu() -> Option<NvidiaGpu> {
                 && kind == DEVPROP_TYPE_UINT64
                 && luid_size == 8)
                 .then(|| u64::from_le_bytes(luid));
-            return Some(NvidiaGpu {
-                asleep: state >= 4,
-                luid,
-            });
+            return Some(NvidiaGpu { asleep, luid });
         }
         None
     }
@@ -999,20 +1042,14 @@ impl Telemetry {
 /// some other reason. `nvidia-smi` also waits until the GPU has been awake for
 /// [`SMI_AWAKE_POLLS`] polls in a row and checks once more just before it starts.
 ///
-/// `nvidia-smi` is tolerated [`GPU_MAX_CONSECUTIVE_FAILURES`] failures in a row before it
-/// is dropped for the session, rather than quitting on the first. The tray starts at login,
-/// and that is exactly when the NVIDIA driver is least likely to be ready -- a cold-booted
-/// or resumed machine can answer "couldn't communicate with the NVIDIA driver" for several
-/// seconds. Quitting on the first sample turned a transient startup condition into a
-/// permanently empty tooltip for the whole session. Once it is dropped the monitor keeps
-/// going on D3DKMT alone, and stops only when that fails as many rounds in a row too.
+/// Repeated driver failures throttle the optional subprocess. Keep checking
+/// Windows power state and temperature while requested, so a driver restart
+/// can recover without restarting the tray and the fan guard keeps its inputs.
 #[cfg(target_os = "windows")]
 pub fn spawn_gpu_telemetry_monitor() -> Telemetry {
     use std::sync::atomic::Ordering;
 
-    let mut smi_failures = 0u32;
-    let mut smi_dropped = false;
-    let mut kmt_failures = 0u32;
+    let mut smi = SmiRetry::default();
     // Age and temperature of the last power sample, for `watts_due`.
     let mut last_watts: Option<(std::time::Instant, u32)> = None;
     // Qualified state for log transitions: only report awake after SMI_AWAKE_POLLS
@@ -1070,11 +1107,6 @@ pub fn spawn_gpu_telemetry_monitor() -> Telemetry {
         }
 
         let kmt_temp = gpu.and_then(|g| g.luid).and_then(d3dkmt_temperature);
-        kmt_failures = if kmt_temp.is_some() {
-            0
-        } else {
-            kmt_failures + 1
-        };
         if let Some(temp) = kmt_temp {
             static FIRST_KMT: std::sync::Once = std::sync::Once::new();
             FIRST_KMT
@@ -1085,7 +1117,7 @@ pub fn spawn_gpu_telemetry_monitor() -> Telemetry {
         let last = last_watts.map(|(at, temp)| (at.elapsed(), temp));
         // The guard still needs the fallback temperature when D3DKMT is unavailable.
         let need_smi_for_temp = kmt_temp.is_none();
-        if !smi_dropped
+        if smi.ready(std::time::Instant::now())
             && (current == Demand::Tooltip || need_smi_for_temp)
             && smi_allowed(awake_polls)
             && watts_due(kmt_temp, last)
@@ -1093,7 +1125,7 @@ pub fn spawn_gpu_telemetry_monitor() -> Telemetry {
         {
             match nvidia_smi_sample() {
                 Ok((smi_temp, watts)) => {
-                    smi_failures = 0;
+                    smi = SmiRetry::default();
                     // Log the first good sample. Without this, "the tooltip shows no GPU
                     // fields" is undiagnosable from a log: success was previously silent,
                     // so an absent reading and a working one looked identical.
@@ -1121,32 +1153,35 @@ pub fn spawn_gpu_telemetry_monitor() -> Telemetry {
                     last_watts = Some((std::time::Instant::now(), temp));
                 }
                 Err(detail) => {
-                    smi_failures += 1;
-                    if smi_failures == 1 {
+                    smi.failed(std::time::Instant::now());
+                    if smi.failures == 1 {
                         log::info!("dGPU nvidia-smi sample failed ({detail}); will retry");
-                    }
-                    if smi_failures >= GPU_MAX_CONSECUTIVE_FAILURES {
-                        // Stop respawning a doomed process. The power drops out of the
-                        // tooltip; the temperature stays if D3DKMT has it.
+                    } else if smi.failures == GPU_MAX_CONSECUTIVE_FAILURES {
                         log::info!(
-                            "dGPU nvidia-smi unavailable after {smi_failures} attempts; not running it again"
+                            "dGPU nvidia-smi unavailable; retrying at most every five minutes"
                         );
-                        smi_dropped = true;
                         GPU_POWER_CW.store(GPU_UNAVAILABLE, Ordering::Relaxed);
                     }
-                    // Leave any previous reading in place: a transient failure shouldn't
-                    // blank a field that was working a few seconds ago.
                 }
             }
         }
 
-        // Both sources out for as long as `nvidia-smi` was given: one failed D3DKMT round
-        // (a driver reset) doesn't end the session's telemetry.
-        if smi_dropped && kmt_failures >= GPU_MAX_CONSECUTIVE_FAILURES {
-            log::info!("dGPU telemetry unavailable (no D3DKMT reading, nvidia-smi dropped); not polling further");
+        // While only the temperature is requested, an old power sample can
+        // outlive its usefulness even when temperatures keep arriving.
+        if last_watts.is_some_and(|(at, _)| at.elapsed() > WATTS_EVERY * 2) {
+            GPU_POWER_CW.store(GPU_UNAVAILABLE, Ordering::Relaxed);
+            last_watts = None;
+        }
+
+        // A missing or reset adapter can leave old readings indefinitely.
+        // Keep brief gaps, but never show a stale temperature as a live one.
+        if kmt_temp.is_none()
+            && gpu_temperature_sample()
+                .is_some_and(|(_, at)| at.elapsed() > librazer::guard::FAN_GUARD_STALE)
+        {
             clear_gpu_temp();
             GPU_POWER_CW.store(GPU_UNAVAILABLE, Ordering::Relaxed);
-            return;
+            last_watts = None;
         }
 
         std::thread::sleep(GPU_POLL_INTERVAL);
@@ -1263,6 +1298,11 @@ unsafe fn power_wnd_proc_inner(
 
     if msg == windows::Win32::UI::WindowsAndMessaging::WM_HOTKEY {
         HOTKEY_PRESSED.store(true, Ordering::Relaxed);
+        wake_main_loop();
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE {
+        DISPLAY_CHANGED.store(true, Ordering::Relaxed);
         wake_main_loop();
         return windows::Win32::Foundation::LRESULT(0);
     }
@@ -1551,10 +1591,10 @@ const SYNAPSE_PROCESSES: &[&str] = &[
 pub fn detect_synapse() -> Option<String> {
     let mut sys = System::new();
     sys.refresh_processes_specifics(ProcessRefreshKind::new());
-    let found: Vec<String> = sys
+    let found: Vec<&str> = sys
         .processes()
         .values()
-        .map(|p| p.name().to_string())
+        .map(|p| p.name())
         .filter(|n| SYNAPSE_PROCESSES.iter().any(|s| s.eq_ignore_ascii_case(n)))
         .collect();
     (!found.is_empty()).then(|| {
@@ -1875,49 +1915,231 @@ pub fn set_windows_power_mode_named(_name: &str) -> Result<()> {
     Ok(())
 }
 
-/// The primary display's current mode.
+#[cfg(windows)]
+use librazer::display;
+
+/// A validated, non-empty, NUL-terminated GDI device name from DisplayConfig.
 #[cfg(target_os = "windows")]
-fn current_display_mode() -> Option<windows::Win32::Graphics::Gdi::DEVMODEW> {
-    use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
-    let mut mode = DEVMODEW {
-        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-        ..Default::default()
-    };
-    // SAFETY: `mode` is a sized DEVMODEW that outlives the call; None = primary display.
-    unsafe { EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut mode).as_bool() }
-        .then_some(mode)
+#[derive(Eq)]
+struct GdiDeviceName {
+    raw: [u16; 32],
+    text: String,
 }
 
-/// Refresh rates the primary display offers at its current resolution, ascending.
 #[cfg(target_os = "windows")]
-pub fn refresh_rates() -> Vec<u32> {
-    use windows::Win32::Graphics::Gdi::{
-        EnumDisplaySettingsW, DEVMODEW, ENUM_DISPLAY_SETTINGS_MODE,
-    };
-    let Some(current) = current_display_mode() else {
-        return Vec::new();
-    };
-    let mut rates = std::collections::BTreeSet::new();
-    for i in 0.. {
+impl PartialEq for GdiDeviceName {
+    fn eq(&self, other: &Self) -> bool {
+        self.text.eq_ignore_ascii_case(&other.text)
+    }
+}
+
+#[cfg(windows)]
+impl GdiDeviceName {
+    fn from_raw(raw: [u16; 32]) -> Option<Self> {
+        let text = display::valid_gdi_device_name(&raw)?;
+        Some(Self { raw, text })
+    }
+
+    fn as_pcwstr(&self) -> windows::core::PCWSTR {
+        windows::core::PCWSTR(self.raw.as_ptr())
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl std::fmt::Debug for GdiDeviceName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn display_mode_summary(mode: &windows::Win32::Graphics::Gdi::DEVMODEW) -> display::DisplayMode {
+    display::DisplayMode {
+        width: mode.dmPelsWidth,
+        height: mode.dmPelsHeight,
+        bits_per_pel: mode.dmBitsPerPel,
+        refresh_hz: mode.dmDisplayFrequency,
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct WindowsDisplay;
+
+#[cfg(target_os = "windows")]
+impl display::DisplayBackend for WindowsDisplay {
+    type Device = GdiDeviceName;
+    type Mode = windows::Win32::Graphics::Gdi::DEVMODEW;
+
+    fn active_paths(&self) -> Option<Vec<display::ActivePath>> {
+        use windows::Win32::Devices::Display::{
+            GetDisplayConfigBufferSizes, QueryDisplayConfig, DISPLAYCONFIG_MODE_INFO,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED, DISPLAYCONFIG_PATH_INFO,
+            QDC_ONLY_ACTIVE_PATHS,
+        };
+        use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
+
+        // A dock or unplug can change the counts between these two calls.
+        for _ in 0..3 {
+            let (mut n_paths, mut n_modes) = (0u32, 0u32);
+            // SAFETY: two out-pointers to locals.
+            if unsafe {
+                GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut n_paths, &mut n_modes)
+            } != ERROR_SUCCESS
+            {
+                return None;
+            }
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n_paths as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); n_modes as usize];
+            // SAFETY: the arrays hold the counts passed with them; no topology id wanted.
+            match unsafe {
+                QueryDisplayConfig(
+                    QDC_ONLY_ACTIVE_PATHS,
+                    &mut n_paths,
+                    paths.as_mut_ptr(),
+                    &mut n_modes,
+                    modes.as_mut_ptr(),
+                    None,
+                )
+            } {
+                ERROR_SUCCESS => {}
+                ERROR_INSUFFICIENT_BUFFER => continue,
+                _ => return None,
+            }
+            paths.truncate(n_paths as usize);
+            return Some(
+                paths
+                    .into_iter()
+                    .map(|p| {
+                        let tech = p.targetInfo.outputTechnology;
+                        let is_internal = tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+                            || tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS
+                            || tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
+                            || tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED;
+                        display::ActivePath {
+                            source: display::SourceId {
+                                adapter_low: p.sourceInfo.adapterId.LowPart,
+                                adapter_high: p.sourceInfo.adapterId.HighPart,
+                                id: p.sourceInfo.id,
+                            },
+                            is_internal,
+                        }
+                    })
+                    .collect(),
+            );
+        }
+        None
+    }
+
+    fn source_device_name(&self, source: display::SourceId) -> Option<Self::Device> {
+        use windows::Win32::Devices::Display::{
+            DisplayConfigGetDeviceInfo, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+            DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+        };
+        use windows::Win32::Foundation::LUID;
+
+        let mut info = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: LUID {
+                    LowPart: source.adapter_low,
+                    HighPart: source.adapter_high,
+                },
+                id: source.id,
+            },
+            ..Default::default()
+        };
+        // SAFETY: the header names its own struct's size and type.
+        if unsafe { DisplayConfigGetDeviceInfo(&mut info.header) } != 0 {
+            return None;
+        }
+        GdiDeviceName::from_raw(info.viewGdiDeviceName)
+    }
+
+    fn current_mode(&self, device: &Self::Device) -> Option<(display::DisplayMode, Self::Mode)> {
+        use windows::Win32::Graphics::Gdi::{
+            EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS,
+        };
+
         let mut mode = DEVMODEW {
             dmSize: std::mem::size_of::<DEVMODEW>() as u16,
             ..Default::default()
         };
-        // SAFETY: as above; mode index `i` enumerates until the call returns FALSE.
-        if !unsafe { EnumDisplaySettingsW(None, ENUM_DISPLAY_SETTINGS_MODE(i), &mut mode) }
-            .as_bool()
-        {
-            break;
+        // SAFETY: `device` is a validated, non-empty, NUL-terminated GDI device name;
+        // `mode` is a sized DEVMODEW that outlives the call.
+        unsafe {
+            EnumDisplaySettingsW(device.as_pcwstr(), ENUM_CURRENT_SETTINGS, &mut mode).as_bool()
         }
-        if mode.dmPelsWidth == current.dmPelsWidth
-            && mode.dmPelsHeight == current.dmPelsHeight
-            && mode.dmBitsPerPel == current.dmBitsPerPel
-            && mode.dmDisplayFrequency > 1
-        {
-            rates.insert(mode.dmDisplayFrequency);
-        }
+        .then(|| (display_mode_summary(&mode), mode))
     }
-    rates.into_iter().collect()
+
+    fn enum_modes(&self, device: &Self::Device) -> Vec<display::DisplayMode> {
+        use windows::Win32::Graphics::Gdi::{
+            EnumDisplaySettingsW, DEVMODEW, ENUM_DISPLAY_SETTINGS_MODE,
+        };
+
+        let mut out = Vec::new();
+        for i in 0.. {
+            let mut mode = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            // SAFETY: `device` is a validated, non-empty, NUL-terminated GDI device name;
+            // mode index `i` enumerates until the call returns FALSE.
+            if !unsafe {
+                EnumDisplaySettingsW(device.as_pcwstr(), ENUM_DISPLAY_SETTINGS_MODE(i), &mut mode)
+            }
+            .as_bool()
+            {
+                break;
+            }
+            out.push(display_mode_summary(&mode));
+        }
+        out
+    }
+
+    fn apply_refresh_rate(
+        &mut self,
+        device: &Self::Device,
+        mut current: Self::Mode,
+        hz: u32,
+    ) -> Result<()> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Gdi::{
+            ChangeDisplaySettingsExW, CDS_UPDATEREGISTRY, DISP_CHANGE_SUCCESSFUL,
+            DM_DISPLAYFREQUENCY,
+        };
+
+        current.dmDisplayFrequency = hz;
+        current.dmFields = DM_DISPLAYFREQUENCY;
+        // SAFETY: `device` is a validated, non-empty, NUL-terminated GDI device name
+        // for the unique, unshared internal panel; `current` is a DEVMODEW from
+        // EnumDisplaySettingsW on that same device with only the frequency changed.
+        let result = unsafe {
+            ChangeDisplaySettingsExW(
+                device.as_pcwstr(),
+                Some(&current),
+                HWND(0),
+                CDS_UPDATEREGISTRY,
+                None,
+            )
+        };
+        if result != DISP_CHANGE_SUCCESSFUL {
+            anyhow::bail!("ChangeDisplaySettingsExW({device:?}): {result:?}");
+        }
+        log::info!("display refresh rate ({device:?}) -> {hz} Hz");
+        Ok(())
+    }
+}
+
+/// Refresh rates the internal panel offers at its current resolution and bit depth, ascending.
+/// Returns empty when no unique, unshared active internal panel is found (for example, external
+/// only, clone mode, or a failed DisplayConfig query).
+#[cfg(target_os = "windows")]
+pub fn refresh_rates() -> Vec<u32> {
+    display::refresh_rates_with(&WindowsDisplay)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1928,88 +2150,12 @@ pub fn refresh_rates() -> Vec<u32> {
 /// The modes Windows offers on the laptop's own panel (width, height, refresh rate), or
 /// `None` when no active display is an internal one (lid closed with an external monitor,
 /// or the query failed). The internal panel is the active path whose output technology
-/// is internal or embedded DisplayPort/UDI, whichever display is primary. The Mini-LED
-/// panel offers different modes in each native mode, so this says which one Windows runs.
+/// is internal, LVDS or embedded DisplayPort/UDI, whichever display is primary, including in clone
+/// mode. The Mini-LED panel offers different modes in each native mode, so this says which
+/// one Windows runs.
 #[cfg(target_os = "windows")]
 pub fn internal_panel_modes() -> Option<Vec<(u32, u32, u32)>> {
-    use windows::core::PCWSTR;
-    use windows::Win32::Devices::Display::{
-        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
-        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
-        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
-        DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
-    };
-    use windows::Win32::Foundation::ERROR_SUCCESS;
-    use windows::Win32::Graphics::Gdi::{
-        EnumDisplaySettingsW, DEVMODEW, ENUM_DISPLAY_SETTINGS_MODE,
-    };
-
-    let (mut n_paths, mut n_modes) = (0u32, 0u32);
-    // SAFETY: two out-pointers to locals.
-    if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut n_paths, &mut n_modes) }
-        != ERROR_SUCCESS
-    {
-        return None;
-    }
-    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n_paths as usize];
-    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); n_modes as usize];
-    // SAFETY: the arrays hold the counts passed with them; no topology id wanted.
-    if unsafe {
-        QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut n_paths,
-            paths.as_mut_ptr(),
-            &mut n_modes,
-            modes.as_mut_ptr(),
-            None,
-        )
-    } != ERROR_SUCCESS
-    {
-        return None;
-    }
-    paths.truncate(n_paths as usize);
-    let internal = paths.iter().find(|p| {
-        let tech = p.targetInfo.outputTechnology;
-        tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
-            || tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
-            || tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED
-    })?;
-    let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-            size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-            adapterId: internal.sourceInfo.adapterId,
-            id: internal.sourceInfo.id,
-        },
-        ..Default::default()
-    };
-    // SAFETY: the header names its own struct's size and type.
-    if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0 {
-        return None;
-    }
-    let name = source.viewGdiDeviceName;
-    let mut out = Vec::new();
-    for i in 0.. {
-        let mut mode = DEVMODEW {
-            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-            ..Default::default()
-        };
-        // SAFETY: `name` is the NUL-terminated GDI device name from the call above.
-        if !unsafe {
-            EnumDisplaySettingsW(
-                PCWSTR(name.as_ptr()),
-                ENUM_DISPLAY_SETTINGS_MODE(i),
-                &mut mode,
-            )
-        }
-        .as_bool()
-        {
-            break;
-        }
-        out.push((mode.dmPelsWidth, mode.dmPelsHeight, mode.dmDisplayFrequency));
-    }
-    Some(out)
+    display::internal_panel_modes_with(&WindowsDisplay)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -2017,34 +2163,12 @@ pub fn internal_panel_modes() -> Option<Vec<(u32, u32, u32)>> {
     None
 }
 
-/// Switch the primary display to `hz` at its current resolution. A no-op when it is
-/// already there, so re-applying a profile doesn't flicker the screen.
+/// Switch the unique, unshared internal panel to `hz` at its current resolution and bit depth.
+/// A no-op when it is already there, so re-applying a profile doesn't flicker the screen.
+/// Fails closed if the internal panel is missing, ambiguous, cloned/shared, or cannot be queried.
 #[cfg(target_os = "windows")]
 pub fn set_refresh_rate(hz: u32) -> Result<()> {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Gdi::{
-        ChangeDisplaySettingsExW, CDS_UPDATEREGISTRY, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY,
-    };
-    let mut mode = current_display_mode().ok_or_else(|| anyhow::anyhow!("no display mode"))?;
-    if mode.dmDisplayFrequency == hz {
-        return Ok(());
-    }
-    anyhow::ensure!(
-        refresh_rates().contains(&hz),
-        "{hz} Hz is not offered at the current resolution"
-    );
-    mode.dmDisplayFrequency = hz;
-    mode.dmFields = DM_DISPLAYFREQUENCY;
-    // SAFETY: `mode` is a DEVMODEW from EnumDisplaySettingsW with only the frequency
-    // changed; None = primary display.
-    let result =
-        unsafe { ChangeDisplaySettingsExW(None, Some(&mode), HWND(0), CDS_UPDATEREGISTRY, None) };
-    anyhow::ensure!(
-        result == DISP_CHANGE_SUCCESSFUL,
-        "ChangeDisplaySettingsExW: {result:?}"
-    );
-    log::info!("display refresh rate -> {hz} Hz");
-    Ok(())
+    display::set_refresh_rate_with(&mut WindowsDisplay, hz)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -2114,6 +2238,39 @@ mod tests {
         kmt_celsius, parse_gpu_telemetry, parse_hotkey, smi_allowed, watts_due, WATTS_EVERY,
     };
 
+    #[cfg(windows)]
+    #[test]
+    fn display_broadcasts_coalesce_until_the_tray_handles_them() {
+        use windows::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE;
+        for _ in 0..2 {
+            // SAFETY: this broadcast branch only sets the flag and wakes the loop.
+            unsafe {
+                super::power_wnd_proc(
+                    Default::default(),
+                    WM_DISPLAYCHANGE,
+                    Default::default(),
+                    Default::default(),
+                );
+            }
+        }
+        assert!(super::take_display_changed());
+        assert!(!super::take_display_changed());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gdi_identity_ignores_case_and_bytes_after_the_terminator() {
+        let name = |s: &str, padding| {
+            let mut raw = [padding; 32];
+            for (v, c) in raw.iter_mut().zip(s.encode_utf16().chain([0])) {
+                *v = c;
+            }
+            super::GdiDeviceName::from_raw(raw).unwrap()
+        };
+        assert_eq!(name(r"\\.\DISPLAY1", 0), name(r"\\.\display1", 1));
+        assert_ne!(name(r"\\.\DISPLAY1", 0), name(r"\\.\DISPLAY2", 0));
+    }
+
     #[test]
     fn idle_telemetry_pauses_without_losing_thermal_protection() {
         use super::{telemetry_demand as demand, Demand::*};
@@ -2159,6 +2316,34 @@ mod tests {
         assert!(!watts_due(Some(52), Some((Duration::from_secs(5), 50))));
         assert!(watts_due(Some(53), Some((Duration::from_secs(5), 50))));
         assert!(watts_due(Some(47), Some((Duration::from_secs(5), 50))));
+    }
+
+    #[test]
+    fn only_confirmed_d0_can_start_gpu_queries() {
+        use super::gpu_power_asleep;
+        assert_eq!(gpu_power_asleep(1), Some(false));
+        assert_eq!(gpu_power_asleep(4), Some(true));
+        for state in [0, 2, 3, 5, u32::MAX] {
+            assert_eq!(gpu_power_asleep(state), None);
+        }
+    }
+
+    #[test]
+    fn a_driver_outage_throttles_retries_without_ending_telemetry() {
+        use super::{SmiRetry, GPU_MAX_CONSECUTIVE_FAILURES};
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut smi = SmiRetry::default();
+        for _ in 0..GPU_MAX_CONSECUTIVE_FAILURES {
+            assert!(smi.ready(now));
+            smi.failed(now);
+        }
+        assert!(!smi.ready(now + Duration::from_secs(299)));
+        let retry = now + Duration::from_secs(300);
+        assert!(smi.ready(retry));
+        smi.failed(retry);
+        assert!(!smi.ready(retry + Duration::from_secs(299)));
+        assert!(smi.ready(retry + Duration::from_secs(300)));
     }
 
     #[test]
